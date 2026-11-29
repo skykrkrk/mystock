@@ -194,41 +194,65 @@ function inTradingPeriod(period, nowMs) {
 function summarizeYahooChartMeta(result) {
   const meta = result?.meta;
   if (!meta) return null;
+
   const regularClose = positiveNumber(meta.regularMarketPrice);
   if (!regularClose) return null;
+
   const nowMs = Date.now();
-  const tp = meta.currentTradingPeriod;
-  const state = inTradingPeriod(tp?.regular, nowMs) ? 'REGULAR'
-    : inTradingPeriod(tp?.pre, nowMs) ? 'PRE'
-      : inTradingPeriod(tp?.post, nowMs) ? 'POST'
+  const tp = meta.currentTradingPeriod || {};
+  const state = inTradingPeriod(tp.regular, nowMs) ? 'REGULAR'
+    : inTradingPeriod(tp.pre, nowMs) ? 'PRE'
+      : inTradingPeriod(tp.post, nowMs) ? 'POST'
         : 'CLOSED';
+
   const quotes = Array.isArray(result.quotes) ? result.quotes : [];
-  const regularStart = toMillis(tp?.regular?.start);
-  const regularEnd = toMillis(tp?.regular?.end);
+  const regularStart = toMillis(tp.regular?.start);
+  const regularEnd = toMillis(tp.regular?.end);
+
+  // 정규장 첫 분봉의 시가. 현재 응답에 해당 분봉이 없으면
+  // 기존 스냅샷의 open을 호출부에서 보존한다.
   const currentSession = quotes
     .filter(q => {
       const time = toMillis(q.date);
-      return Number.isFinite(time) && time >= regularStart && time < regularEnd &&
+      return Number.isFinite(time) &&
+        Number.isFinite(regularStart) &&
+        Number.isFinite(regularEnd) &&
+        time >= regularStart && time < regularEnd &&
         positiveNumber(q.open) > 0;
     })
     .sort((a, b) => toMillis(a.date) - toMillis(b.date));
   const open = positiveNumber(currentSession[0]?.open);
-  const extPeriod = state === 'PRE' ? tp?.pre : state === 'POST' ? tp?.post : null;
+
+  // includePrePost 응답의 quotes에서 현재 PRE 또는 POST 세션의
+  // 가장 최근 유효한 종가를 추출한다. 메타의 hasPrePostMarketData는
+  // 데이터 제공 가능 여부일 뿐, 현재 장외 체결이 있다는 뜻은 아니다.
+  const extPeriod = state === 'PRE' ? tp.pre : state === 'POST' ? tp.post : null;
   const extStart = toMillis(extPeriod?.start);
   const extEnd = toMillis(extPeriod?.end);
-  const intervalMs = 15 * 60_000;
+  const maxAgeMs = 30 * 60_000; // 15분봉 기준 최대 2개 구간
   const extQuote = extPeriod
     ? quotes
-      .filter(q => {
-        const time = toMillis(q.date);
-        return Number.isFinite(time) && time >= extStart && time < extEnd &&
-          nowMs - time <= intervalMs * 2 && positiveNumber(q.close) > 0;
-      })
-      .sort((a, b) => toMillis(b.date) - toMillis(a.date))[0]
+        .filter(q => {
+          const time = toMillis(q.date);
+          return Number.isFinite(time) &&
+            Number.isFinite(extStart) &&
+            Number.isFinite(extEnd) &&
+            time >= extStart && time < extEnd &&
+            time <= nowMs &&
+            nowMs - time <= maxAgeMs &&
+            positiveNumber(q.close) > 0;
+        })
+        .sort((a, b) => toMillis(b.date) - toMillis(a.date))[0]
     : null;
+
   const hasExt = Boolean(extQuote);
-  const previousClose = positiveNumber(meta.previousClose) || positiveNumber(meta.chartPreviousClose);
+  const previousClose =
+    positiveNumber(meta.previousClose) ||
+    positiveNumber(meta.chartPreviousClose);
+
   const regularTime = toMillis(meta.regularMarketTime);
+  const extTime = extQuote ? toMillis(extQuote.date) : NaN;
+
   return {
     source: 'chart',
     updatedAt: nowMs,
@@ -237,8 +261,10 @@ function summarizeYahooChartMeta(result) {
     regularClose,
     previousClose,
     hasExt,
-    price: hasExt ? extQuote.close : regularClose,
-    time: hasExt ? toMillis(extQuote.date) : Number.isFinite(regularTime) ? regularTime : nowMs,
+    price: hasExt ? positiveNumber(extQuote.close) : regularClose,
+    time: hasExt
+      ? extTime
+      : Number.isFinite(regularTime) ? regularTime : nowMs,
   };
 }
 
