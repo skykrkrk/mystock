@@ -27,7 +27,7 @@ const CHART_INTERVAL = '15m';
 const INTERVALS = new Set([CHART_INTERVAL]);
 const HISTORY_TTL_MS = 45_000;
 const YAHOO_SNAPSHOT_MIN_INTERVAL_MS = 10_000;
-const YAHOO_RATE_LIMIT_INITIAL_BACKOFF_MS = 5_000;
+const YAHOO_RATE_LIMIT_INITIAL_BACKOFF_MS = 60_000;
 const YAHOO_RATE_LIMIT_MAX_BACKOFF_MS = 15 * 60_000;
 // Naver index history is returned as minute rows and aggregated into 15-minute bars.
 
@@ -493,20 +493,20 @@ function extractNaverLatestClose(rows, code) {
 
 function getNaverSessionCloses(rows, today = getNaverDateRange().endDate) {
   const krOpen = isMarketOpenByClock('KR');
-  const closeByDate = new Map();
+  const dates = new Set();
   for (const row of rows) {
     const stamp = row.localDateTime;
     if (typeof stamp !== 'string' || !/^\d{14}$/.test(stamp)) continue;
     const date = stamp.slice(0, 8);
     if (date === today && krOpen) continue;
-    const closeTime = Date.UTC(
-      Number(stamp.slice(0, 4)), Number(stamp.slice(4, 6)) - 1, Number(stamp.slice(6, 8)),
-      Number(stamp.slice(8, 10)), Number(stamp.slice(10, 12)), Number(stamp.slice(12, 14))
-    ) / 1000 - 32400;
-    const prev = closeByDate.get(date) || 0;
-    if (closeTime > prev) closeByDate.set(date, closeTime);
+    dates.add(date);
   }
-  return Array.from(closeByDate.values()).sort((a, b) => a - b);
+  const closes = [];
+  for (const d of dates) {
+    // KST 15:30:00 = UTC 06:30:00 (15분봉 버킷 시각과 정확히 일치시킴)
+    closes.push(Date.UTC(Number(d.slice(0, 4)), Number(d.slice(4, 6)) - 1, Number(d.slice(6, 8)), 6, 30, 0) / 1000);
+  }
+  return closes.sort((a, b) => a - b);
 }
 
 function getYahooSessionCloses(result) {
@@ -862,7 +862,7 @@ function positionSessionCloseMarkers(ctx) {
   }
   const from = Number(range.from);
   const to = Number(range.to);
-  const width = ctx.chartEl.clientWidth;
+  const width = ctx.markerLayer.clientWidth || ctx.chartEl.clientWidth;
   const frag = document.createDocumentFragment();
 
   for (const closeTime of ctx.sessionCloses) {
@@ -878,7 +878,8 @@ function positionSessionCloseMarkers(ctx) {
       if (typeof nearestTime !== 'number' || Math.abs(nearestTime - closeTime) > INTERVAL_SEC) continue;
       x = timeScale.logicalToCoordinate(index + (nearestTime < closeTime ? 0.5 : -0.5));
     }
-    if (x === null || x < 0 || x > width) continue;
+    if (x === null || x < 0 || x > width + 2) continue;
+    if (x >= width) x = width - 1;
 
     const marker = document.createElement('div');
     marker.className = 'session-close-marker';
