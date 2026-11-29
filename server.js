@@ -355,7 +355,7 @@ function cached(key, ttlMs, loader) {
 
 let hlNextAt = 0;
 let hlQueue = Promise.resolve();
-const HL_MIN_GAP_MS = 250;
+const HL_MIN_GAP_MS = 334; // 3회/초 제한을 피하기 위해 1/3초 간격으로 호출
 
 function scheduleHL(fn) {
   const run = hlQueue.then(async () => {
