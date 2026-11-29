@@ -21,14 +21,11 @@ const HL_REST_URL = 'https://api.hyperliquid.xyz/info';
 const HL_WS_URL = 'wss://api.hyperliquid.xyz/ws';
 const NAVER_REALTIME_URL = 'https://polling.finance.naver.com/api/realtime?query=SERVICE_INDEX:';
 const NAVER_INDEX_CHART_URL = 'https://api.stock.naver.com/chart/domestic/index/';
-const USE_YAHOO_PROXY = true; // && process.env.RENDER;
+const USE_YAHOO_PROXY = false; // && process.env.RENDER;
 const YAHOO_PROXY_URL = 'https://ticker-proxy.skykrkrk.workers.dev/';
 const CHART_INTERVAL = '15m';
 const INTERVALS = new Set([CHART_INTERVAL]);
 const HISTORY_TTL_MS = 45_000;
-const YAHOO_SNAPSHOT_MIN_INTERVAL_MS = 10_000;
-const YAHOO_RATE_LIMIT_INITIAL_BACKOFF_MS = 60_000;
-const YAHOO_RATE_LIMIT_MAX_BACKOFF_MS = 15 * 60_000;
 // Naver index history is returned as minute rows and aggregated into 15-minute bars.
 
 const yahooFinance = new YahooFinance({
@@ -178,49 +175,14 @@ function getIntervalBucketTime(date, interval) {
   return Math.floor(timestamp / intervalMs) * intervalMs / 1000;
 }
 
-// ───────────────────────── Yahoo quote 스냅샷 (기준가 / 장외가격 / 장상태) ─────────────────────────
+// ───────────────────────── Yahoo chart 스냅샷 (기준가 / 장외가격 / 장상태) ─────────────────────────
 const yahooSnapshot = new Map();   // symbol -> { source, updatedAt, state, open, regularClose, previousClose, hasExt, price, time }
 let yahooSnapshotAt = 0;
 let yahooSnapshotPromise = null;
-let yahooSnapshotRetryAt = 0;
-let yahooRateLimitFailures = 0;
-let yahooChartFallbackAt = 0;
-let yahooChartFallbackPromise = null;
-const YAHOO_CHART_FALLBACK_INTERVAL_MS = 30_000;
+const YAHOO_SNAPSHOT_MIN_INTERVAL_MS = 30_000;
 
 function positiveNumber(v) { return Number.isFinite(v) && v > 0 ? v : 0; }
 function toMillis(t) { return t instanceof Date ? t.getTime() : new Date(t).getTime(); }
-
-function isYahooRateLimitError(error) {
-  return Number(error?.code) === 429 || /\b429\b/.test(String(error?.message || error));
-}
-
-function isYahooCrumbError(error) {
-  return /set-cookie|crumb/i.test(String(error?.message || error));
-}
-
-function summarizeYahooQuote(q) {
-  const state = typeof q.marketState === 'string' ? q.marketState : '';
-  const isPre = state === 'PRE' || state === 'PREPRE';
-  const extPrice = positiveNumber(isPre ? q.preMarketPrice : q.postMarketPrice);
-  const extTime = toMillis(isPre ? q.preMarketTime : q.postMarketTime);
-  const hasExt = state !== 'REGULAR' && extPrice > 0;
-  const fullDayPrice = positiveNumber(q.regularMarketPrice);
-  const fullDayChange = Number.isFinite(q.regularMarketChange) ? q.regularMarketChange : NaN;
-  const previousClose = positiveNumber(fullDayPrice - fullDayChange) ||
-    positiveNumber(q.regularMarketPreviousClose);
-  return {
-    source: 'quote',
-    updatedAt: Date.now(),
-    state,
-    open: positiveNumber(q.regularMarketOpen),
-    regularClose: fullDayPrice,
-    previousClose,
-    hasExt,
-    price: hasExt ? extPrice : q.regularMarketPrice,
-    time: hasExt && Number.isFinite(extTime) ? extTime : toMillis(q.regularMarketTime),
-  };
-}
 
 function inTradingPeriod(period, nowMs) {
   if (!period) return false;
@@ -240,100 +202,85 @@ function summarizeYahooChartMeta(result) {
     : inTradingPeriod(tp?.pre, nowMs) ? 'PRE'
       : inTradingPeriod(tp?.post, nowMs) ? 'POST'
         : 'CLOSED';
-  const previousClose = positiveNumber(meta.previousClose);
-  const time = toMillis(meta.regularMarketTime);
+  const quotes = Array.isArray(result.quotes) ? result.quotes : [];
+  const regularStart = toMillis(tp?.regular?.start);
+  const regularEnd = toMillis(tp?.regular?.end);
+  const currentSession = quotes
+    .filter(q => {
+      const time = toMillis(q.date);
+      return Number.isFinite(time) && time >= regularStart && time < regularEnd &&
+        positiveNumber(q.open) > 0;
+    })
+    .sort((a, b) => toMillis(a.date) - toMillis(b.date));
+  const open = positiveNumber(currentSession[0]?.open);
+  const extPeriod = state === 'PRE' ? tp?.pre : state === 'POST' ? tp?.post : null;
+  const extStart = toMillis(extPeriod?.start);
+  const extEnd = toMillis(extPeriod?.end);
+  const intervalMs = 15 * 60_000;
+  const extQuote = extPeriod
+    ? quotes
+      .filter(q => {
+        const time = toMillis(q.date);
+        return Number.isFinite(time) && time >= extStart && time < extEnd &&
+          nowMs - time <= intervalMs * 2 && positiveNumber(q.close) > 0;
+      })
+      .sort((a, b) => toMillis(b.date) - toMillis(a.date))[0]
+    : null;
+  const hasExt = Boolean(extQuote);
+  const previousClose = positiveNumber(meta.previousClose) || positiveNumber(meta.chartPreviousClose);
+  const regularTime = toMillis(meta.regularMarketTime);
   return {
     source: 'chart',
     updatedAt: nowMs,
     state,
-    open: 0,
+    open,
     regularClose,
     previousClose,
-    hasExt: false,
-    price: regularClose,
-    time: Number.isFinite(time) ? time : nowMs,
+    hasExt,
+    price: hasExt ? extQuote.close : regularClose,
+    time: hasExt ? toMillis(extQuote.date) : Number.isFinite(regularTime) ? regularTime : nowMs,
   };
 }
 
 function updateYahooSnapshotFromChart(symbol, result) {
   const existing = yahooSnapshot.get(symbol);
-  if (existing?.source === 'quote' && Date.now() - existing.updatedAt < 120_000) return;
+  if (existing && Date.now() - existing.updatedAt < 120_000) return;
   const snap = summarizeYahooChartMeta(result);
-  if (snap) yahooSnapshot.set(symbol, snap);
+  if (snap) {
+    snap.open = snap.open || existing?.open || 0;
+    yahooSnapshot.set(symbol, snap);
+  }
 }
-
-function refreshYahooSnapshotFromCharts() {
-  if (yahooChartFallbackPromise) return yahooChartFallbackPromise;
-  const now = Date.now();
-  if (now - yahooChartFallbackAt < YAHOO_CHART_FALLBACK_INTERVAL_MS) return Promise.resolve();
-  yahooChartFallbackPromise = (async () => {
-    const period1 = new Date(now - 60 * 60 * 1000);
-    let idx = 0;
-    let updated = 0;
-    const worker = async () => {
-      while (idx < YAHOO_ITEMS.length) {
-        const item = YAHOO_ITEMS[idx++];
-        try {
-          const result = await yahooFinance.chart(item.symbol, { period1, interval: CHART_INTERVAL });
-          updateYahooSnapshotFromChart(item.symbol, result);
-          updated++;
-        } catch (e) {
-          logThrottled('yahoo-chart-fallback:' + item.id, '[Yahoo] ' + item.id + ' chart 폴백 실패:', e?.message || e);
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(4, YAHOO_ITEMS.length) }, worker));
-    const finishedAt = Date.now();
-    yahooChartFallbackAt = finishedAt;
-    if (updated > 0) {
-      yahooSnapshotAt = finishedAt;
-    }
-  })().finally(() => { yahooChartFallbackPromise = null; });
-  return yahooChartFallbackPromise;
-}
-
-const YAHOO_SYMBOLS = YAHOO_ITEMS.map(item => item.symbol);
-const YAHOO_QUOTE_FIELDS = [
-  'symbol', 'marketState',
-  'regularMarketPrice', 'regularMarketChange', 'regularMarketPreviousClose',
-  'regularMarketOpen', 'regularMarketTime',
-  'preMarketPrice', 'preMarketTime', 'postMarketPrice', 'postMarketTime',
-];
 
 function refreshYahooSnapshot() {
   if (yahooSnapshotPromise) return yahooSnapshotPromise;
   const now = Date.now();
-  if (now < yahooSnapshotRetryAt) {
-    return refreshYahooSnapshotFromCharts();
-  }
   if (now - yahooSnapshotAt < YAHOO_SNAPSHOT_MIN_INTERVAL_MS) return Promise.resolve();
-  yahooSnapshotPromise = yahooFinance.quote(YAHOO_SYMBOLS, { fields: YAHOO_QUOTE_FIELDS })
-    .then((quotes) => {
-      for (const q of quotes) yahooSnapshot.set(q.symbol, summarizeYahooQuote(q));
-      yahooSnapshotAt = Date.now();
-      yahooRateLimitFailures = 0;
-      yahooSnapshotRetryAt = 0;
-    })
-    .catch((error) => {
-      const rateLimit = isYahooRateLimitError(error);
-      const crumbError = isYahooCrumbError(error);
-      if (rateLimit || crumbError) {
-        yahooRateLimitFailures++;
-        const backoffMs = Math.min(
-          YAHOO_RATE_LIMIT_INITIAL_BACKOFF_MS * 2 ** (yahooRateLimitFailures - 1),
-          YAHOO_RATE_LIMIT_MAX_BACKOFF_MS
-        );
-        yahooSnapshotRetryAt = Date.now() + backoffMs;
-        logThrottled(
-          rateLimit ? 'yahoo-rate-limit' : 'yahoo-crumb',
-          '[Yahoo] quote 실패; chart 메타데이터로 폴백 (' + Math.round(backoffMs / 1000) + 's 후 재시도):',
-          error?.message || error
-        );
-        return refreshYahooSnapshotFromCharts();
+  yahooSnapshotPromise = (async () => {
+    const period1 = new Date(now - 24 * 60 * 60 * 1000);
+    let idx = 0;
+    const worker = async () => {
+      while (idx < YAHOO_ITEMS.length) {
+        const item = YAHOO_ITEMS[idx++];
+        try {
+          const result = await yahooFinance.chart(item.symbol, {
+            period1,
+            interval: CHART_INTERVAL,
+            includePrePost: true,
+          });
+          const snap = summarizeYahooChartMeta(result);
+          if (snap) {
+            snap.open = snap.open || yahooSnapshot.get(item.symbol)?.open || 0;
+            yahooSnapshot.set(item.symbol, snap);
+          }
+        } catch (e) {
+          logThrottled('yahoo-chart-snapshot:' + item.id, '[Yahoo] ' + item.id + ' chart 스냅샷 실패:', e?.message || e);
+        }
       }
-      throw error;
-    })
-    .finally(() => { yahooSnapshotPromise = null; });
+    };
+    await Promise.all(Array.from({ length: Math.min(4, YAHOO_ITEMS.length) }, worker));
+    yahooSnapshotAt = Date.now();
+  })().finally(() => { yahooSnapshotPromise = null; });
   return yahooSnapshotPromise;
 }
 
@@ -726,7 +673,7 @@ app.get('/api/history', async (req, res) => {
 
   try {
     if (item.source === 'yahoo') {
-      try { await refreshYahooSnapshot(); } catch (e) { logThrottled('yahoo-snapshot', '[Yahoo] quote 스냅샷 실패:', e?.message || e); }
+      try { await refreshYahooSnapshot(); } catch (e) { logThrottled('yahoo-snapshot', '[Yahoo] chart 스냅샷 실패:', e?.message || e); }
     }
     const isOpen = isRegularMarketOpen(item);
     const usePfsymbol = Boolean(item.pfsymbol && !isOpen);
@@ -1287,7 +1234,11 @@ function startYahooChartPoller(feed) {
     busy = true;
     try {
       const period1 = new Date(Date.now() - 60 * 60 * 1000);   // 최신 15분봉 확인용
-      const result = await yahooFinance.chart(item.symbol, { period1, interval: feed.interval });
+      const result = await yahooFinance.chart(item.symbol, {
+        period1,
+        interval: feed.interval,
+        includePrePost: true,
+      });
       updateYahooSnapshotFromChart(item.symbol, result);
       const quotes = Array.isArray(result.quotes) ? result.quotes : [];
       if (!feed.closed) {
@@ -1324,7 +1275,7 @@ function startYahooQuotePoller(feed) {
         const snap = yahooSnapshot.get(item.symbol);
         if (!snap || !Number.isFinite(snap.price) || !Number.isFinite(snap.time)) {
           if (yahooSnapshotAt > 0) {
-            logThrottled('yahoo-quote:' + item.id, '[Yahoo] ' + item.id + ' quote 값 없음');
+            logThrottled('yahoo-snapshot:' + item.id, '[Yahoo] ' + item.id + ' 스냅샷 값 없음');
           }
           continue;
         }
@@ -1347,7 +1298,7 @@ function startYahooQuotePoller(feed) {
         }
       }
     } catch (e) {
-      logThrottled('yahoo-quote', '[Yahoo] quote 폴링 실패:', e?.message || e);
+      logThrottled('yahoo-snapshot', '[Yahoo] chart 스냅샷 폴링 실패:', e?.message || e);
     } finally {
       busy = false;
     }
