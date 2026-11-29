@@ -32,12 +32,13 @@ const YAHOO_RATE_LIMIT_MAX_BACKOFF_MS = 15 * 60_000;
 
 const yahooFinance = new YahooFinance({
   suppressNotices: ['yahooSurvey'],
-  fetch: (input, init) => {
-    const request = new Request(input, init);
-    const proxyUrl = new URL(YAHOO_PROXY_URL);
-    proxyUrl.searchParams.set('url', request.url);
-    return globalThis.fetch(new Request(proxyUrl, request));
-  },
+  // 프록시 워커 사용 시 아래 fetch 주석 해제
+  // fetch: (input, init) => {
+  //   const request = new Request(input, init);
+  //   const proxyUrl = new URL(YAHOO_PROXY_URL);
+  //   proxyUrl.searchParams.set('url', request.url);
+  //   return globalThis.fetch(new Request(proxyUrl, request));
+  // },
 });
 const app = express();
 const server = createServer(app);
@@ -81,6 +82,7 @@ const SYMBOLS = [
   { id: 'QQQM',  symbol: 'QQQM',      name: 'QQQM',       market: 'US',   source: 'yahoo' },
 ];
 
+const SYMBOL_BY_ID = new Map(SYMBOLS.map(s => [s.id, s]));
 const YAHOO_ITEMS = SYMBOLS.filter(s => s.source === 'yahoo');
 const NAVER_ITEMS = SYMBOLS.filter(s => s.source === 'naver');
 const HL_BY_SYMBOL = new Map();
@@ -101,6 +103,12 @@ const lastLog = new Map();
 function logThrottled(key, ...args) {
   const now = Date.now();
   if (now - (lastLog.get(key) ?? 0) < 60_000) return;
+  if (lastLog.size >= 200) {
+    for (const [k, ts] of lastLog) {
+      if (now - ts >= 60_000) lastLog.delete(k);
+    }
+    if (lastLog.size >= 200) lastLog.delete(lastLog.keys().next().value);
+  }
   lastLog.set(key, now);
   console.error(...args);
 }
@@ -109,15 +117,35 @@ process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e))
 
 // ───────────────────────── 장 시간 및 상태 판별 ─────────────────────────
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const ZONED_PARTS_FMT = new Map();
+const ISO_DATE_FMT = new Map();
+
+function formatIsoDate(date, timeZone) {
+  let fmt = ISO_DATE_FMT.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', { timeZone });
+    ISO_DATE_FMT.set(timeZone, fmt);
+  }
+  return fmt.format(date);
+}
+
 function zonedParts(date, timeZone) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone, hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false,
-  }).formatToParts(date);
-  const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
-  return {
-    dow: WEEKDAYS.indexOf(p.weekday),
-    mins: (Number(p.hour) % 24) * 60 + Number(p.minute),
-  };
+  let fmt = ZONED_PARTS_FMT.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone, hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false,
+    });
+    ZONED_PARTS_FMT.set(timeZone, fmt);
+  }
+  let dow = -1;
+  let hour = 0;
+  let minute = 0;
+  for (const x of fmt.formatToParts(date)) {
+    if (x.type === 'weekday') dow = WEEKDAYS.indexOf(x.value);
+    else if (x.type === 'hour') hour = Number(x.value);
+    else if (x.type === 'minute') minute = Number(x.value);
+  }
+  return { dow, mins: (hour % 24) * 60 + minute };
 }
 
 function isMarketOpenByClock(market, now = new Date()) {
@@ -149,17 +177,25 @@ function getIntervalBucketTime(date, interval) {
 }
 
 // ───────────────────────── Yahoo quote 스냅샷 (기준가 / 장외가격 / 장상태) ─────────────────────────
-const yahooSnapshot = new Map();   // symbol -> { state, open, regularClose, previousClose, hasExt, price, time }
+const yahooSnapshot = new Map();   // symbol -> { source, updatedAt, state, open, regularClose, previousClose, hasExt, price, time }
 let yahooSnapshotAt = 0;
 let yahooSnapshotPromise = null;
 let yahooSnapshotRetryAt = 0;
 let yahooRateLimitFailures = 0;
+let yahooQuoteCrumbBackoff = false;
+let yahooChartFallbackAt = 0;
+let yahooChartFallbackPromise = null;
+const YAHOO_CHART_FALLBACK_INTERVAL_MS = 30_000;
 
 function positiveNumber(v) { return Number.isFinite(v) && v > 0 ? v : 0; }
 function toMillis(t) { return t instanceof Date ? t.getTime() : new Date(t).getTime(); }
 
 function isYahooRateLimitError(error) {
   return Number(error?.code) === 429 || /\b429\b/.test(String(error?.message || error));
+}
+
+function isYahooCrumbError(error) {
+  return /set-cookie|crumb/i.test(String(error?.message || error));
 }
 
 function summarizeYahooQuote(q) {
@@ -173,6 +209,8 @@ function summarizeYahooQuote(q) {
   const previousClose = positiveNumber(fullDayPrice - fullDayChange) ||
     positiveNumber(q.regularMarketPreviousClose);
   return {
+    source: 'quote',
+    updatedAt: Date.now(),
     state,
     open: positiveNumber(q.regularMarketOpen),
     regularClose: fullDayPrice,
@@ -183,30 +221,122 @@ function summarizeYahooQuote(q) {
   };
 }
 
+function inTradingPeriod(period, nowMs) {
+  if (!period) return false;
+  const start = toMillis(period.start);
+  const end = toMillis(period.end);
+  return Number.isFinite(start) && Number.isFinite(end) && nowMs >= start && nowMs < end;
+}
+
+function summarizeYahooChartMeta(result) {
+  const meta = result?.meta;
+  if (!meta) return null;
+  const regularClose = positiveNumber(meta.regularMarketPrice);
+  if (!regularClose) return null;
+  const nowMs = Date.now();
+  const tp = meta.currentTradingPeriod;
+  const state = inTradingPeriod(tp?.regular, nowMs) ? 'REGULAR'
+    : inTradingPeriod(tp?.pre, nowMs) ? 'PRE'
+      : inTradingPeriod(tp?.post, nowMs) ? 'POST'
+        : 'CLOSED';
+  const previousClose = positiveNumber(meta.previousClose);
+  const time = toMillis(meta.regularMarketTime);
+  return {
+    source: 'chart',
+    updatedAt: nowMs,
+    state,
+    open: 0,
+    regularClose,
+    previousClose,
+    hasExt: false,
+    price: regularClose,
+    time: Number.isFinite(time) ? time : nowMs,
+  };
+}
+
+function updateYahooSnapshotFromChart(symbol, result) {
+  const existing = yahooSnapshot.get(symbol);
+  if (existing?.source === 'quote' && Date.now() - existing.updatedAt < 120_000) return;
+  const snap = summarizeYahooChartMeta(result);
+  if (snap) yahooSnapshot.set(symbol, snap);
+}
+
+function refreshYahooSnapshotFromCharts() {
+  if (yahooChartFallbackPromise) return yahooChartFallbackPromise;
+  const now = Date.now();
+  if (now - yahooChartFallbackAt < YAHOO_CHART_FALLBACK_INTERVAL_MS) return Promise.resolve();
+  yahooChartFallbackPromise = (async () => {
+    const period1 = new Date(now - 60 * 60 * 1000);
+    let idx = 0;
+    let updated = 0;
+    const worker = async () => {
+      while (idx < YAHOO_ITEMS.length) {
+        const item = YAHOO_ITEMS[idx++];
+        try {
+          const result = await yahooFinance.chart(item.symbol, { period1, interval: CHART_INTERVAL });
+          updateYahooSnapshotFromChart(item.symbol, result);
+          updated++;
+        } catch (e) {
+          logThrottled('yahoo-chart-fallback:' + item.id, '[Yahoo] ' + item.id + ' chart 폴백 실패:', e?.message || e);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, YAHOO_ITEMS.length) }, worker));
+    if (updated > 0) {
+      yahooSnapshotAt = Date.now();
+      yahooChartFallbackAt = yahooSnapshotAt;
+    }
+  })().finally(() => { yahooChartFallbackPromise = null; });
+  return yahooChartFallbackPromise;
+}
+
+const YAHOO_SYMBOLS = YAHOO_ITEMS.map(item => item.symbol);
+const YAHOO_QUOTE_FIELDS = [
+  'symbol', 'marketState',
+  'regularMarketPrice', 'regularMarketChange', 'regularMarketPreviousClose',
+  'regularMarketOpen', 'regularMarketTime',
+  'preMarketPrice', 'preMarketTime', 'postMarketPrice', 'postMarketTime',
+];
+
 function refreshYahooSnapshot() {
   if (yahooSnapshotPromise) return yahooSnapshotPromise;
   const now = Date.now();
-  if (now < yahooSnapshotRetryAt) return Promise.resolve();
+  if (now < yahooSnapshotRetryAt) {
+    return yahooQuoteCrumbBackoff ? refreshYahooSnapshotFromCharts() : Promise.resolve();
+  }
   if (now - yahooSnapshotAt < YAHOO_SNAPSHOT_MIN_INTERVAL_MS) return Promise.resolve();
-  yahooSnapshotPromise = yahooFinance.quote(YAHOO_ITEMS.map(item => item.symbol))
+  yahooSnapshotPromise = yahooFinance.quote(YAHOO_SYMBOLS, { fields: YAHOO_QUOTE_FIELDS })
     .then((quotes) => {
       for (const q of quotes) yahooSnapshot.set(q.symbol, summarizeYahooQuote(q));
       yahooSnapshotAt = Date.now();
       yahooRateLimitFailures = 0;
       yahooSnapshotRetryAt = 0;
+      yahooQuoteCrumbBackoff = false;
     })
     .catch((error) => {
-      if (isYahooRateLimitError(error)) {
+      const rateLimit = isYahooRateLimitError(error);
+      const crumbError = isYahooCrumbError(error);
+      if (rateLimit || crumbError) {
         yahooRateLimitFailures++;
         const backoffMs = Math.min(
           YAHOO_RATE_LIMIT_INITIAL_BACKOFF_MS * 2 ** (yahooRateLimitFailures - 1),
           YAHOO_RATE_LIMIT_MAX_BACKOFF_MS
         );
         yahooSnapshotRetryAt = Date.now() + backoffMs;
-        logThrottled(
-          'yahoo-rate-limit',
-          '[Yahoo] quote rate limited; pausing retries for ' + Math.round(backoffMs / 1000) + 's'
-        );
+        yahooQuoteCrumbBackoff = crumbError && !rateLimit;
+        if (rateLimit) {
+          logThrottled(
+            'yahoo-rate-limit',
+            '[Yahoo] quote rate limited; pausing retries for ' + Math.round(backoffMs / 1000) + 's'
+          );
+        } else {
+          logThrottled(
+            'yahoo-crumb',
+            '[Yahoo] quote cookie/crumb 실패; chart 메타데이터로 폴백 (' + Math.round(backoffMs / 1000) + 's 후 재시도):',
+            error?.message || error
+          );
+          return refreshYahooSnapshotFromCharts();
+        }
       }
       throw error;
     })
@@ -215,6 +345,9 @@ function refreshYahooSnapshot() {
 }
 
 function isRegularMarketOpen(item, now = new Date()) {
+  if (item.market === 'FX24' && !isMarketOpenByClock('FX24', now)) {
+    return false;
+  }
   if (item.source === 'yahoo') {
     const snap = yahooSnapshot.get(item.symbol);
     if (snap && Date.now() - yahooSnapshotAt < 120_000 && snap.state) {
@@ -232,8 +365,14 @@ function isRegularMarketOpen(item, now = new Date()) {
 // ───────────────────────── 히스토리 캐시 ─────────────────────────
 const historyCache = new Map();
 function cached(key, ttlMs, loader) {
+  const now = Date.now();
   const hit = historyCache.get(key);
-  if (hit && hit.exp > Date.now()) return hit.promise;
+  if (hit && hit.exp > now) return hit.promise;
+  if (historyCache.size > 40) {
+    for (const [k, v] of historyCache) {
+      if (v.exp <= now) historyCache.delete(k);
+    }
+  }
   const promise = loader().then(
     (data) => {
       if (!data.points.length) historyCache.delete(key); // 빈 결과는 캐시하지 않음
@@ -244,7 +383,7 @@ function cached(key, ttlMs, loader) {
       throw err;
     }
   );
-  historyCache.set(key, { exp: Date.now() + ttlMs, promise });
+  historyCache.set(key, { exp: now + ttlMs, promise });
   return promise;
 }
 
@@ -292,6 +431,16 @@ async function fetchNaverJson(url) {
   return response.json();
 }
 
+const CHART_INTERVAL_MIN = Number.parseInt(CHART_INTERVAL, 10);
+
+function getNaverDateRange(lookbackDays = 7) {
+  const today = formatIsoDate(new Date(), 'Asia/Seoul');
+  const [y, m, d] = today.split('-').map(Number);
+  const startDate = new Date(Date.UTC(y, m - 1, d - lookbackDays))
+    .toISOString().slice(0, 10).replaceAll('-', '');
+  return { startDate, endDate: today.replaceAll('-', '') };
+}
+
 async function fetchNaverIndexHistory(code, startDate, endDate) {
   const url = NAVER_INDEX_CHART_URL + encodeURIComponent(code) + '/minute' +
     '?startDateTime=' + startDate + '0900&endDateTime=' + endDate + '1530';
@@ -302,15 +451,22 @@ async function fetchNaverIndexHistory(code, startDate, endDate) {
   return json;
 }
 
-async function fetchNaverLatestClose(code) {
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Seoul' });
-  const [year, month, day] = today.split('-').map(Number);
-  const startDate = new Date(Date.UTC(year, month - 1, day - 7))
-    .toISOString().slice(0, 10).replaceAll('-', '');
-  const rows = await fetchNaverIndexHistory(code, startDate, today.replaceAll('-', ''));
-  const latestRow = rows
-    .filter(row => typeof row.localDateTime === 'string' && /^\d{14}$/.test(row.localDateTime))
-    .sort((a, b) => b.localDateTime.localeCompare(a.localDateTime))[0];
+function parseNaverPrice(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value !== 'string') return NaN;
+  return Number(value.replaceAll(',', '').trim());
+}
+
+function extractNaverLatestClose(rows, code) {
+  let latestStamp = '';
+  let latestRow = null;
+  for (const row of rows) {
+    const s = row.localDateTime;
+    if (typeof s === 'string' && /^\d{14}$/.test(s) && s > latestStamp) {
+      latestStamp = s;
+      latestRow = row;
+    }
+  }
   const close = latestRow ? parseNaverPrice(latestRow.currentPrice) : NaN;
   if (!Number.isFinite(close) || close <= 0) {
     throw new Error('Naver latest close unavailable for ' + code);
@@ -318,25 +474,20 @@ async function fetchNaverLatestClose(code) {
   return close;
 }
 
-function parseNaverPrice(value) {
-  if (typeof value === 'number') return value;
-  if (typeof value !== 'string') return NaN;
-  return Number(value.replaceAll(',', '').trim());
-}
-
-function getNaverSessionCloses(rows) {
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Seoul' }).replaceAll('-', '');
+function getNaverSessionCloses(rows, today = getNaverDateRange().endDate) {
+  const krOpen = isMarketOpenByClock('KR');
   const closeByDate = new Map();
   for (const row of rows) {
     const stamp = row.localDateTime;
     if (typeof stamp !== 'string' || !/^\d{14}$/.test(stamp)) continue;
     const date = stamp.slice(0, 8);
-    if (date === today && isMarketOpenByClock('KR')) continue;
+    if (date === today && krOpen) continue;
     const closeTime = Date.UTC(
       Number(stamp.slice(0, 4)), Number(stamp.slice(4, 6)) - 1, Number(stamp.slice(6, 8)),
       Number(stamp.slice(8, 10)), Number(stamp.slice(10, 12)), Number(stamp.slice(12, 14))
-    ) / 1000 - 9 * 60 * 60;
-    closeByDate.set(date, Math.max(closeByDate.get(date) || 0, closeTime));
+    ) / 1000 - 32400;
+    const prev = closeByDate.get(date) || 0;
+    if (closeTime > prev) closeByDate.set(date, closeTime);
   }
   return Array.from(closeByDate.values()).sort((a, b) => a - b);
 }
@@ -348,17 +499,12 @@ function getYahooSessionCloses(result) {
     : Array.isArray(periods?.regular) ? periods.regular.flat() : [];
   const current = result.meta?.currentTradingPeriod?.regular;
   if (current) regular.push(current);
-  return Array.from(new Set(regular
-    .map(period => period.end instanceof Date
-      ? Math.floor(period.end.getTime() / 1000)
-      : Number(period.end))
-    .filter(Number.isFinite)))
-    .sort((a, b) => a - b);
-}
-
-async function fetchYahooSessionCloses(symbol, period1) {
-  const result = await yahooFinance.chart(symbol, { period1, interval: CHART_INTERVAL });
-  return getYahooSessionCloses(result);
+  const set = new Set();
+  for (const period of regular) {
+    const t = period.end instanceof Date ? Math.floor(period.end.getTime() / 1000) : Number(period.end);
+    if (Number.isFinite(t)) set.add(t);
+  }
+  return Array.from(set).sort((a, b) => a - b);
 }
 
 // 15분봉 기준 히스토리(표시 구간 + 전일 종가)
@@ -367,52 +513,60 @@ async function loadBaseHistory(item, days, usePfsymbol = false) {
   if (item.source === 'hl' || usePfsymbol) {
     const lookbackMs = (days === 1 ? 36 : 60) * 3600 * 1000;
     const coin = usePfsymbol ? item.pfsymbol : item.symbol;
-    const period1 = new Date(Date.now() - 6 * 24 * 3600 * 1000);
-    const sessionClosesPromise = item.source === 'naver'
-      ? (async () => {
-        const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Seoul' });
-        const [year, month, day] = today.split('-').map(Number);
-        const startDate = new Date(Date.UTC(year, month - 1, day - 7))
-          .toISOString().slice(0, 10).replaceAll('-', '');
-        const rows = await fetchNaverIndexHistory(item.symbol, startDate, today.replaceAll('-', ''));
-        return getNaverSessionCloses(rows);
+    const nowMs = Date.now();
+
+    const naverPromise = item.source === 'naver'
+      ? (() => {
+        const { startDate, endDate } = getNaverDateRange();
+        return fetchNaverIndexHistory(item.symbol, startDate, endDate).then(rows => ({ rows, endDate }));
       })()
+      : null;
+
+    const sessionClosesPromise = naverPromise
+      ? naverPromise.then(({ rows, endDate }) => getNaverSessionCloses(rows, endDate))
       : item.market === 'US'
-        ? fetchYahooSessionCloses(item.symbol, period1)
+        ? yahooFinance.chart(item.symbol, { period1: new Date(nowMs - 6 * 24 * 3600 * 1000), interval })
+          .then(getYahooSessionCloses)
         : Promise.resolve([]);
+
     const [arr, regularClose, sessionCloses] = await Promise.all([
-      fetchHLCandles(coin, interval, Date.now() - lookbackMs, Date.now()),
-      usePfsymbol && item.source === 'naver'
-        ? fetchNaverLatestClose(item.symbol)
+      fetchHLCandles(coin, interval, nowMs - lookbackMs, nowMs),
+      usePfsymbol && naverPromise
+        ? naverPromise.then(({ rows }) => extractNaverLatestClose(rows, item.symbol))
         : Promise.resolve(0),
       sessionClosesPromise.catch(e => {
         logThrottled('session-close:' + item.id, '[session close] ' + item.id + ' 데이터 조회 실패:', e?.message || e);
         return [];
       }),
     ]);
-    const points = arr
-      .map(c => ({ time: Math.floor(c.t / 1000), value: parseFloat(c.c) }))
-      .filter(p => Number.isFinite(p.value))
-      .sort((a, b) => a.time - b.time);
+
+    const points = [];
+    for (const c of arr) {
+      const value = parseFloat(c.c);
+      if (Number.isFinite(value)) points.push({ time: Math.floor(c.t / 1000), value, o: c.o, rawT: Number(c.t) });
+    }
+    points.sort((a, b) => a.time - b.time);
 
     if (points.length === 0) return { points: [], prevClose: 0, sessionCloses };
 
     const now = new Date();
     const utcMidnightToday = Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1000);
-    const utcMidnightYesterday = utcMidnightToday - 86400;
+    const utcMidnightTodayMs = utcMidnightToday * 1000;
+    const startCut = days === 1 ? utcMidnightToday : utcMidnightToday - 86400;
 
-    const beforeToday = points.filter(p => p.time < utcMidnightToday);
-    const prevClose = beforeToday.length > 0 ? beforeToday[beforeToday.length - 1].value : points[0].value;
+    let prevClose = points[0].value;
+    let todayFirst = null;
+    const displayPoints = [];
+    for (const p of points) {
+      if (p.time < utcMidnightToday) prevClose = p.value;
+      if (p.time >= startCut) displayPoints.push({ time: p.time, value: p.value });
+      if (p.rawT >= utcMidnightTodayMs && (!todayFirst || p.rawT < todayFirst.rawT)) todayFirst = p;
+    }
 
-    const startCut = days === 1 ? utcMidnightToday : utcMidnightYesterday;
-    const displayPoints = points.filter(p => p.time >= startCut);
-
-    // 시작가: 오늘(UTC) 첫 캔들의 시가. 아직 오늘 캔들이 없으면 전일 종가로 대체
-    const todayFirst = arr
-      .filter(c => Number(c.t) >= utcMidnightToday * 1000)
-      .sort((a, b) => a.t - b.t)[0];
     const openRaw = todayFirst ? parseFloat(todayFirst.o) : NaN;
-    const shown = displayPoints.length > 0 ? displayPoints : points.slice(-96);   // 15분봉 24시간치
+    const shown = displayPoints.length > 0
+      ? displayPoints
+      : points.slice(-96).map(({ time, value }) => ({ time, value }));   // 15분봉 24시간치
     return {
       points: shown,
       prevClose,
@@ -423,118 +577,118 @@ async function loadBaseHistory(item, days, usePfsymbol = false) {
   }
 
   if (item.source === 'naver') {
-    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Seoul' });
-    const [year, month, day] = today.split('-').map(Number);
-    const startDate = new Date(Date.UTC(year, month - 1, day - 7))
-      .toISOString().slice(0, 10).replaceAll('-', '');
-    const endDate = today.replaceAll('-', '');
+    const { startDate, endDate } = getNaverDateRange();
     const rows = await fetchNaverIndexHistory(item.symbol, startDate, endDate);
-    const sessionCloses = getNaverSessionCloses(rows);
-    const minutePoints = rows
-      .map(row => {
-        const stamp = row.localDateTime;
-        if (typeof stamp !== 'string' || !/^\d{14}$/.test(stamp)) return null;
-        const value = parseNaverPrice(row.currentPrice);
-        const day = stamp.slice(0, 8);
-        const minuteOfDay = Number(stamp.slice(8, 10)) * 60 + Number(stamp.slice(10, 12));
-        const intervalMinutes = Number.parseInt(interval, 10);
-        const bucket = Math.floor((minuteOfDay - 540) / intervalMinutes);
-        const bucketTime = Math.floor(new Date(
-          day.slice(0, 4) + '-' + day.slice(4, 6) + '-' + day.slice(6, 8) + 'T09:00:00+09:00'
-        ).getTime() / 1000) + bucket * intervalMinutes * 60;
-        return {
-          time: bucketTime,
-          value,
-          open: parseNaverPrice(row.openPrice),
-          dayStr: day,
-          bucket,
-        };
-      })
-      .filter(p => p && Number.isFinite(p.time) && Number.isFinite(p.value) && p.bucket >= 0)
-      .sort((a, b) => a.time - b.time);
+    const sessionCloses = getNaverSessionCloses(rows, endDate);
 
-    if (minutePoints.length === 0) return { points: [], prevClose: 0, sessionCloses };
-
+    const dayStartCache = new Map();
     const buckets = new Map();
-    for (const point of minutePoints) {
-      buckets.set(point.dayStr + ':' + point.bucket, { time: point.time, value: point.value, dayStr: point.dayStr });
-    }
-    const points = Array.from(buckets.values()).sort((a, b) => a.time - b.time);
-    const uniqueDays = Array.from(new Set(points.map(p => p.dayStr)));
-    const targetDays = uniqueDays.slice(-days);
-    const displayPoints = points
-      .filter(p => targetDays.includes(p.dayStr))
-      .map(({ time, value }) => ({ time, value }));
-    const latestDisplayDay = targetDays[targetDays.length - 1];
-    const previousDayPoints = points.filter(p => p.dayStr < latestDisplayDay);
-    const prevClose = previousDayPoints.length > 0
-      ? previousDayPoints[previousDayPoints.length - 1].value
-      : displayPoints[0].value;
+    const firstByDay = new Map();
 
-    // 시작가: 마지막 표시일 첫 분봉의 시가(없으면 그 분봉 값). 종가: 마지막 값
-    const lastDisplayDay = targetDays[targetDays.length - 1];
-    const firstOfDay = minutePoints.find(p => p.dayStr === lastDisplayDay);
+    for (const row of rows) {
+      const stamp = row.localDateTime;
+      if (typeof stamp !== 'string' || !/^\d{14}$/.test(stamp)) continue;
+      const value = parseNaverPrice(row.currentPrice);
+      if (!Number.isFinite(value)) continue;
+      const day = stamp.slice(0, 8);
+      const minuteOfDay = Number(stamp.slice(8, 10)) * 60 + Number(stamp.slice(10, 12));
+      const bucket = Math.floor((minuteOfDay - 540) / CHART_INTERVAL_MIN);
+      if (bucket < 0) continue;
+
+      let dayStartSec = dayStartCache.get(day);
+      if (dayStartSec === undefined) {
+        dayStartSec = Date.UTC(Number(day.slice(0, 4)), Number(day.slice(4, 6)) - 1, Number(day.slice(6, 8))) / 1000;
+        dayStartCache.set(day, dayStartSec);
+      }
+      const time = dayStartSec + bucket * CHART_INTERVAL_MIN * 60;
+      if (!Number.isFinite(time)) continue;
+
+      const key = day + ':' + bucket;
+      const existing = buckets.get(key);
+      if (!existing || stamp >= existing.stamp) {
+        buckets.set(key, { time, value, dayStr: day, stamp });
+      }
+      const first = firstByDay.get(day);
+      if (!first || stamp < first.stamp) {
+        firstByDay.set(day, { stamp, open: parseNaverPrice(row.openPrice), value });
+      }
+    }
+
+    if (buckets.size === 0) return { points: [], prevClose: 0, sessionCloses };
+
+    const points = Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+    const uniqueDays = [];
+    for (const p of points) {
+      if (uniqueDays[uniqueDays.length - 1] !== p.dayStr) uniqueDays.push(p.dayStr);
+    }
+    const targetDays = new Set(uniqueDays.slice(-days));
+    const latestDisplayDay = uniqueDays[uniqueDays.length - 1];
+
+    const displayPoints = [];
+    let prevClose = NaN;
+    for (const p of points) {
+      if (p.dayStr < latestDisplayDay) prevClose = p.value;
+      if (targetDays.has(p.dayStr)) displayPoints.push({ time: p.time, value: p.value });
+    }
+    if (!Number.isFinite(prevClose)) prevClose = displayPoints[0].value;
+
+    const firstOfDay = firstByDay.get(latestDisplayDay);
     const open = firstOfDay && firstOfDay.open > 0 ? firstOfDay.open : (firstOfDay ? firstOfDay.value : 0);
     return { points: displayPoints, prevClose, open, close: displayPoints[displayPoints.length - 1].value, sessionCloses };
   }
 
   // 최근 거래일과 전일 종가를 포함하도록 Yahoo 15분봉을 6일 조회한다.
-  const lookbackDays = 6;
-  const period1 = new Date(Date.now() - lookbackDays * 24 * 3600 * 1000);
+  const period1 = new Date(Date.now() - 6 * 24 * 3600 * 1000);
   const result = await yahooFinance.chart(item.symbol, { period1, interval });
+  updateYahooSnapshotFromChart(item.symbol, result);
   const sessionCloses = getYahooSessionCloses(result);
   const quotes = Array.isArray(result.quotes) ? result.quotes : [];
   const tz = item.market === 'KR' ? 'Asia/Seoul' : 'America/New_York';
 
-  const bucketed = quotes
-    .filter(q => q.close !== null && q.close !== undefined)
-    .map(q => {
-      const date = new Date(q.date);
-      return {
-        time: getIntervalBucketTime(date, interval),
-        value: q.close,
-        open: q.open,
-        dayStr: date.toLocaleDateString('en-CA', { timeZone: tz }),
-      };
-    })
-    .filter(point => Number.isFinite(point.time))
-    .sort((a, b) => a.time - b.time);
   const pointsByTime = new Map();
-  for (const point of bucketed) pointsByTime.set(point.time, point);
-  const valid = Array.from(pointsByTime.values());
+  for (const q of quotes) {
+    if (q.close === null || q.close === undefined) continue;
+    const date = new Date(q.date);
+    const time = getIntervalBucketTime(date, interval);
+    if (!Number.isFinite(time)) continue;
+    pointsByTime.set(time, {
+      time,
+      value: q.close,
+      open: q.open,
+      dayStr: formatIsoDate(date, tz),
+    });
+  }
+  const valid = Array.from(pointsByTime.values()).sort((a, b) => a.time - b.time);
 
   if (valid.length === 0) return { points: [], prevClose: 0, sessionCloses };
 
-  const uniqueDays = Array.from(new Set(valid.map(v => v.dayStr)));
-  const targetDays = uniqueDays.slice(-days);
-  // FX24: "지금" 기준이 아니라 마지막 데이터 시각 기준으로 N일치를 자른다 (주말에도 빈 차트가 되지 않도록)
-  const lastTime = valid[valid.length - 1].time;
-  const displayPoints = item.market === 'FX24'
-    ? valid
-      .filter(v => v.time >= lastTime - days * 24 * 3600)
-      .map(v => ({ time: v.time, value: v.value }))
-    : valid
-      .filter(v => targetDays.includes(v.dayStr))
-      .map(v => ({ time: v.time, value: v.value }));
-
-  let prevClose = 0;
-  if (uniqueDays.length >= 2) {
-    const prevDayStr = uniqueDays[uniqueDays.length - 2];
-    const prevDayPoints = valid.filter(v => v.dayStr === prevDayStr);
-    prevClose = prevDayPoints[prevDayPoints.length - 1].value;
-  } else {
-    prevClose = result.meta?.chartPreviousClose || displayPoints[0].value;
+  const uniqueDays = [];
+  for (const v of valid) {
+    if (uniqueDays[uniqueDays.length - 1] !== v.dayStr) uniqueDays.push(v.dayStr);
   }
+  const targetDays = new Set(uniqueDays.slice(-days));
+  const prevDayStr = uniqueDays.length >= 2 ? uniqueDays[uniqueDays.length - 2] : null;
+  const lastDay = uniqueDays[uniqueDays.length - 1];
+
+  const displayPoints = [];
+  let prevClose = 0;
+  let firstOfDay = null;
+  for (const v of valid) {
+    if (targetDays.has(v.dayStr)) {
+      displayPoints.push({ time: v.time, value: v.value });
+    }
+    if (prevDayStr && v.dayStr === prevDayStr) prevClose = v.value;
+    if (!firstOfDay && v.dayStr === lastDay) firstOfDay = v;
+  }
+  if (!prevDayStr) prevClose = result.meta?.chartPreviousClose || displayPoints[0].value;
 
   // 시작가: 마지막 날 첫 분봉의 시가(없으면 그 값). 종가: 마지막 값. (실제 응답에서는 아래 quote 스냅샷 값이 우선한다)
-  const lastDay = uniqueDays[uniqueDays.length - 1];
-  const firstOfDay = valid.find(v => v.dayStr === lastDay);
   const open = firstOfDay && firstOfDay.open > 0 ? firstOfDay.open : (firstOfDay ? firstOfDay.value : 0);
   return { points: displayPoints, prevClose, open, close: valid[valid.length - 1].value, sessionCloses };
 }
 
 // ───────────────────────── HTTP 라우트 ─────────────────────────
-app.get('/chart-lib.js', (req, res) => res.sendFile(chartLibPath));
+app.get('/chart-lib.js', (req, res) => res.sendFile(chartLibPath, { maxAge: '1d' }));
 
 app.get('/api/symbols', async (req, res) => {
   try {
@@ -549,7 +703,7 @@ app.get('/api/symbols', async (req, res) => {
 app.get('/api/history', async (req, res) => {
   const { id, interval } = req.query;
   const days = parseInt(req.query.days, 10) === 1 ? 1 : 2;
-  const item = SYMBOLS.find(s => s.id === id);
+  const item = SYMBOL_BY_ID.get(id);
   if (!item) return res.status(404).json({ error: 'Unknown symbol' });
   if (!INTERVALS.has(interval)) return res.status(400).json({ error: 'Invalid interval' });
 
@@ -675,19 +829,27 @@ function tickFormatter(time, type) {
   return type <= 2 ? kstDate.format(d) : kstTime.format(d);
 }
 
+const INTERVAL_SEC = Number.parseInt(CHART_INTERVAL, 10) * 60;
+
 function positionSessionCloseMarkers(ctx) {
-  ctx.markerLayer.replaceChildren();
-  if (!ctx.sessionCloses.length) return;
+  if (!ctx.sessionCloses.length) {
+    if (ctx.markerLayer.childElementCount) ctx.markerLayer.replaceChildren();
+    return;
+  }
 
   const timeScale = ctx.chart.timeScale();
   const range = timeScale.getVisibleRange();
-  if (!range) return;
+  if (!range) {
+    ctx.markerLayer.replaceChildren();
+    return;
+  }
   const from = Number(range.from);
   const to = Number(range.to);
-  const intervalSeconds = Number.parseInt(CHART_INTERVAL, 10) * 60;
+  const width = ctx.chartEl.clientWidth;
+  const frag = document.createDocumentFragment();
 
   for (const closeTime of ctx.sessionCloses) {
-    if (closeTime < from - intervalSeconds || closeTime > to + intervalSeconds) continue;
+    if (closeTime < from - INTERVAL_SEC || closeTime > to + INTERVAL_SEC) continue;
 
     let x = timeScale.timeToCoordinate(closeTime);
     if (x === null) {
@@ -696,16 +858,17 @@ function positionSessionCloseMarkers(ctx) {
       const nearestX = timeScale.logicalToCoordinate(index);
       if (nearestX === null) continue;
       const nearestTime = timeScale.coordinateToTime(nearestX);
-      if (typeof nearestTime !== 'number' || Math.abs(nearestTime - closeTime) > intervalSeconds) continue;
+      if (typeof nearestTime !== 'number' || Math.abs(nearestTime - closeTime) > INTERVAL_SEC) continue;
       x = timeScale.logicalToCoordinate(index + (nearestTime < closeTime ? 0.5 : -0.5));
     }
-    if (x === null || x < 0 || x > ctx.chartEl.clientWidth) continue;
+    if (x === null || x < 0 || x > width) continue;
 
     const marker = document.createElement('div');
     marker.className = 'session-close-marker';
     marker.style.left = x + 'px';
-    ctx.markerLayer.appendChild(marker);
+    frag.appendChild(marker);
   }
+  ctx.markerLayer.replaceChildren(frag);
 }
 
 filterOpenEl.addEventListener('change', () => {
@@ -737,10 +900,16 @@ function updateHeader(ctx, price, priceTime = ctx.lastTime) {
   const sign = diff > 0 ? '+' : '';
   const cls = diff > 0 ? 'up' : (diff < 0 ? 'down' : 'flat');
   const color = diff > 0 ? UP_COLOR : (diff < 0 ? DOWN_COLOR : FLAT_COLOR);
-  ctx.priceEl.className = 'price ' + cls;
-  ctx.pctEl.className = cls;
+  if (ctx.lastCls !== cls) {
+    ctx.lastCls = cls;
+    ctx.priceEl.className = 'price ' + cls;
+    ctx.pctEl.className = cls;
+  }
   ctx.pctEl.textContent = sign + pct.toFixed(2) + '%';
-  ctx.series.applyOptions({ lineColor: color, topColor: color + '33', bottomColor: color + '00' });
+  if (ctx.lastColor !== color) {
+    ctx.lastColor = color;
+    ctx.series.applyOptions({ lineColor: color, topColor: color + '33', bottomColor: color + '00' });
+  }
 }
 
 function getReferencePrice(ctx) {
@@ -811,95 +980,64 @@ async function refreshStatus() {
   }
 }
 
+const CHART_OPTS = {
+  autoSize: true,
+  layout: { background: { color: '#131722' }, textColor: '#6b7280', fontSize: 10 },
+  grid: { vertLines: { visible: false }, horzLines: { color: '#1b202c' } },
+  rightPriceScale: { visible: true, borderVisible: false, scaleMargins: { top: 0.12, bottom: 0.12 } },
+  timeScale: {
+    visible: true, timeVisible: true, secondsVisible: false, borderColor: '#222631',
+    fixLeftEdge: true, fixRightEdge: true,
+    tickMarkFormatter: tickFormatter
+  },
+  crosshair: { mode: 0 },
+  handleScroll: false,
+  handleScale: false,
+  localization: { timeFormatter: (ts) => kstTime.format(new Date(ts * 1000)) }
+};
+const SERIES_OPTS = { lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false };
+const CARD_HTML = '<div class="top"><div><span class="name"></span><span class="ticker"></span></div><div class="price-wrap"><span class="last-time"></span><span class="price flat">-</span></div></div><div class="sub"><span class="badge"></span><span class="flat">0.00%</span></div><div class="chart"><div class="session-close-marker-layer"></div></div>';
+
 async function init() {
   const res = await fetch('/api/symbols');
   const symbols = await res.json();
+  const frag = document.createDocumentFragment();
+  const pendingCharts = [];
 
   for (const item of symbols) {
     const card = document.createElement('div');
     const isPf = isPfMarket(item, item.isOpen);
     card.className = 'card' + (item.isOpen ? '' : ' closed') + (isPf ? ' pf' : '');
+    card.innerHTML = CARD_HTML;
 
-    const top = document.createElement('div');
-    top.className = 'top';
-
-    const titleBox = document.createElement('div');
-    const nameSpan = document.createElement('span');
-    nameSpan.className = 'name';
-    nameSpan.textContent = item.name;
-    const tickerSpan = document.createElement('span');
-    tickerSpan.className = 'ticker';
-    tickerSpan.textContent = item.symbol;
-    titleBox.appendChild(nameSpan);
-    titleBox.appendChild(tickerSpan);
-
-    const priceSpan = document.createElement('span');
-    priceSpan.className = 'price flat';
-    priceSpan.textContent = '-';
-
-    const timeSpan = document.createElement('span');
-    timeSpan.className = 'last-time';
-
-    const priceWrap = document.createElement('div');
-    priceWrap.className = 'price-wrap';
-    priceWrap.appendChild(timeSpan);
-    priceWrap.appendChild(priceSpan);
-
-    top.appendChild(titleBox);
-    top.appendChild(priceWrap);
-
-    const sub = document.createElement('div');
-    sub.className = 'sub';
-
-    const badge = document.createElement('span');
+    card.querySelector('.name').textContent = item.name;
+    card.querySelector('.ticker').textContent = item.symbol;
+    const timeSpan = card.querySelector('.last-time');
+    const priceSpan = card.querySelector('.price');
+    const badge = card.querySelector('.badge');
     badge.className = 'badge' + (item.isOpen || isPf ? ' open' : '');
     badge.textContent = getMarketBadge(item, item.isOpen);
+    const pctSpan = card.querySelector('.sub > .flat');
+    const chEl = card.querySelector('.chart');
+    const markerLayer = chEl.firstElementChild;
 
-    const pctSpan = document.createElement('span');
-    pctSpan.className = 'flat';
-    pctSpan.textContent = '0.00%';
+    frag.appendChild(card);
+    pendingCharts.push({ item, card, badge, chEl, markerLayer, timeSpan, priceSpan, pctSpan });
+  }
+  gridEl.appendChild(frag);
 
-    sub.appendChild(badge);
-    sub.appendChild(pctSpan);
-
-    const chEl = document.createElement('div');
-    chEl.className = 'chart';
-
-    card.appendChild(top);
-    card.appendChild(sub);
-    card.appendChild(chEl);
-    gridEl.appendChild(card);
-
-    const chart = createChart(chEl, {
-      autoSize: true,
-      layout: { background: { color: '#131722' }, textColor: '#6b7280', fontSize: 10 },
-      grid: { vertLines: { visible: false }, horzLines: { color: '#1b202c' } },
-      rightPriceScale: { visible: true, borderVisible: false, scaleMargins: { top: 0.12, bottom: 0.12 } },
-      timeScale: {
-        visible: true, timeVisible: true, secondsVisible: false, borderColor: '#222631',
-        fixLeftEdge: true, fixRightEdge: true,
-        tickMarkFormatter: tickFormatter
-      },
-      crosshair: { mode: 0 },
-      handleScroll: false,
-      handleScale: false,
-      localization: { timeFormatter: (ts) => kstTime.format(new Date(ts * 1000)) }
-    });
-
-    const series = chart.addSeries(AreaSeries, { lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-    const markerLayer = document.createElement('div');
-    markerLayer.className = 'session-close-marker-layer';
-    chEl.appendChild(markerLayer);
-
+  for (const p of pendingCharts) {
+    const chart = createChart(p.chEl, CHART_OPTS);
+    const series = chart.addSeries(AreaSeries, SERIES_OPTS);
     const ctx = {
-      item, chart, series, card, badge, prevClose: 0, previousClose: 0,
-      currentPrice: 0, currentPriceTime: 0, isOpen: item.isOpen, yahooBase: null,
-      lastTime: 0, prevLine: null,
-      chartEl: chEl, markerLayer, sessionCloses: [], timeEl: timeSpan,
-      priceEl: priceSpan,
-      pctEl: pctSpan
+      item: p.item, chart, series, card: p.card, badge: p.badge,
+      prevClose: 0, previousClose: 0, currentPrice: 0, currentPriceTime: 0,
+      isOpen: p.item.isOpen, yahooBase: null, lastTime: 0, prevLine: null,
+      lastCls: 'flat', lastColor: '',
+      chartEl: p.chEl, markerLayer: p.markerLayer, sessionCloses: [],
+      timeEl: p.timeSpan, priceEl: p.priceSpan, pctEl: p.pctSpan
     };
-    cards.set(item.id, ctx);
+    cards.set(p.item.id, ctx);
     const updateMarkers = () => positionSessionCloseMarkers(ctx);
     chart.timeScale().subscribeVisibleTimeRangeChange(updateMarkers);
     chart.timeScale().subscribeSizeChange(updateMarkers);
@@ -939,14 +1077,13 @@ async function loadOne(id, ctx, days, seq, attempt = 0) {
     setReferencePrice(ctx, getReferencePrice(ctx));
     ctx.series.setData(points);                        // 빈 배열이면 이전 간격의 잔상도 지움
     ctx.lastTime = 0;
-    positionSessionCloseMarkers(ctx);
     if (points.length > 0) {
       const last = points[points.length - 1];
       ctx.lastTime = last.time;
       updateHeader(ctx, last.value, last.time);
       ctx.chart.timeScale().fitContent();
-      positionSessionCloseMarkers(ctx);
     }
+    positionSessionCloseMarkers(ctx);
   } catch (e) {
     console.error('history load failed:', id, e);
   }
@@ -1048,6 +1185,7 @@ app.get('/', (req, res) => {
 const feeds = new Map();
 
 function broadcast(feed, obj) {
+  if (feed.clients.size === 0) return;
   const data = JSON.stringify(obj);
   for (const c of feed.clients) {
     if (c.readyState === WebSocket.OPEN) c.send(data);
@@ -1098,16 +1236,14 @@ function connectHL(feed) {
     const now = Date.now();
     for (const target of targets) {
       if (target.source !== 'hl' && isRegularMarketOpen(target)) continue;
-      broadcast(feed, {
+      const msg = {
         id: target.id,
         point: { time: Math.floor(candleStart / 1000), value },
-      });
+      };
       if (Number.isFinite(candleEnd) && now <= candleEnd) {
-        broadcast(feed, {
-          id: target.id,
-          quote: { time: Math.floor(now / 1000), value },
-        });
+        msg.quote = { time: Math.floor(now / 1000), value };
       }
+      broadcast(feed, msg);
     }
   });
 
@@ -1134,13 +1270,18 @@ function startYahooChartPoller(feed) {
     try {
       const period1 = new Date(Date.now() - 60 * 60 * 1000);   // 최신 15분봉 확인용
       const result = await yahooFinance.chart(item.symbol, { period1, interval: feed.interval });
+      updateYahooSnapshotFromChart(item.symbol, result);
       const quotes = Array.isArray(result.quotes) ? result.quotes : [];
-      const valid = quotes.filter(q => q.close !== null && q.close !== undefined);
-      if (valid.length > 0 && !feed.closed) {
-        const latest = valid[valid.length - 1];
-        const time = getIntervalBucketTime(latest.date, feed.interval);
-        if (Number.isFinite(time)) {
-          broadcast(feed, { id: item.id, point: { time, value: latest.close } });
+      if (!feed.closed) {
+        for (let i = quotes.length - 1; i >= 0; i--) {
+          const latest = quotes[i];
+          if (latest.close !== null && latest.close !== undefined) {
+            const time = getIntervalBucketTime(latest.date, feed.interval);
+            if (Number.isFinite(time)) {
+              broadcast(feed, { id: item.id, point: { time, value: latest.close } });
+            }
+            break;
+          }
         }
       }
     } catch (e) {
@@ -1153,6 +1294,7 @@ function startYahooChartPoller(feed) {
 
 function startYahooQuotePoller(feed) {
   let busy = false;
+  const lastSent = new Map();
   const poll = async () => {
     if (busy || feed.closed) return;
     busy = true;
@@ -1166,6 +1308,9 @@ function startYahooQuotePoller(feed) {
           logThrottled('yahoo-quote:' + item.id, '[Yahoo] ' + item.id + ' quote 값 없음');
           continue;
         }
+        const sig = snap.price + '|' + snap.time + '|' + isOpen + '|' + snap.hasExt + '|' + snap.previousClose + '|' + snap.regularClose;
+        if (lastSent.get(item.id) === sig) continue;
+        lastSent.set(item.id, sig);
         if (!feed.closed) {
           broadcast(feed, {
             id: item.id,
