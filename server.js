@@ -26,7 +26,7 @@ const CHART_INTERVAL = '15m';
 const INTERVALS = new Set([CHART_INTERVAL]);
 const HISTORY_TTL_MS = 45_000;
 const YAHOO_SNAPSHOT_MIN_INTERVAL_MS = 5_000;
-const YAHOO_RATE_LIMIT_INITIAL_BACKOFF_MS = 15_000;
+const YAHOO_RATE_LIMIT_INITIAL_BACKOFF_MS = 5_000;
 const YAHOO_RATE_LIMIT_MAX_BACKOFF_MS = 15 * 60_000;
 // Naver index history is returned as minute rows and aggregated into 15-minute bars.
 
@@ -378,27 +378,51 @@ function cached(key, ttlMs, loader) {
   return promise;
 }
 
-// HL 캔들 조회: 일시 장애(타임아웃, 429, 빈 응답)에 대비해 3회 재시도하고, 실패 시 상태/본문을 남긴다.
+let hlNextAt = 0;
+let hlQueue = Promise.resolve();
+const HL_MIN_GAP_MS = 250;
+
+function scheduleHL(fn) {
+  const run = hlQueue.then(async () => {
+    const wait = hlNextAt - Date.now();
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    hlNextAt = Date.now() + HL_MIN_GAP_MS;
+    return fn();
+  });
+  hlQueue = run.catch(() => {});
+  return run;
+}
+
+// HL 캔들 조회: 동시/연속 호출을 직렬·페이싱하고 429 시 공유 백오프 후 최대 3회 재시도한다.
 async function fetchHLCandles(coin, interval, startTime, endTime) {
   let lastErr;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const response = await fetch(HL_REST_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: 'candleSnapshot',
-          req: { coin, interval, startTime, endTime },
-        }),
-        signal: AbortSignal.timeout(8_000),
+      return await scheduleHL(async () => {
+        const response = await fetch(HL_REST_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: 'candleSnapshot',
+            req: { coin, interval, startTime, endTime },
+          }),
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!response.ok) {
+          if (response.status === 429) {
+            const retryAfterSec = Number(response.headers.get('retry-after'));
+            const backoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? retryAfterSec * 1000
+              : 2_000 * (attempt + 1);
+            hlNextAt = Math.max(hlNextAt, Date.now() + backoffMs);
+          }
+          const body = (await response.text().catch(() => '')).slice(0, 200);
+          throw new Error('HL HTTP ' + response.status + ' ' + body);
+        }
+        const raw = await response.json();
+        if (Array.isArray(raw) && raw.length > 0) return raw;
+        throw new Error('HL 빈 응답: ' + JSON.stringify(raw).slice(0, 200));
       });
-      if (!response.ok) {
-        const body = (await response.text().catch(() => '')).slice(0, 200);
-        throw new Error('HL HTTP ' + response.status + ' ' + body);
-      }
-      const raw = await response.json();
-      if (Array.isArray(raw) && raw.length > 0) return raw;
-      lastErr = new Error('HL 빈 응답: ' + JSON.stringify(raw).slice(0, 200));
     } catch (e) {
       lastErr = e;
     }
