@@ -21,6 +21,7 @@ const HL_REST_URL = 'https://api.hyperliquid.xyz/info';
 const HL_WS_URL = 'wss://api.hyperliquid.xyz/ws';
 const NAVER_REALTIME_URL = 'https://polling.finance.naver.com/api/realtime?query=SERVICE_INDEX:';
 const NAVER_INDEX_CHART_URL = 'https://api.stock.naver.com/chart/domestic/index/';
+const USE_YAHOO_PROXY = true; // && process.env.RENDER;
 const YAHOO_PROXY_URL = 'https://ticker-proxy.skykrkrk.workers.dev/';
 const CHART_INTERVAL = '15m';
 const INTERVALS = new Set([CHART_INTERVAL]);
@@ -32,13 +33,14 @@ const YAHOO_RATE_LIMIT_MAX_BACKOFF_MS = 15 * 60_000;
 
 const yahooFinance = new YahooFinance({
   suppressNotices: ['yahooSurvey'],
-  // 프록시 워커 사용 시 아래 fetch 주석 해제
-  // fetch: (input, init) => {
-  //   const request = new Request(input, init);
-  //   const proxyUrl = new URL(YAHOO_PROXY_URL);
-  //   proxyUrl.searchParams.set('url', request.url);
-  //   return globalThis.fetch(new Request(proxyUrl, request));
-  // },
+  ...(USE_YAHOO_PROXY ? {
+    fetch: (input, init) => {
+      const request = new Request(input, init);
+      const proxyUrl = new URL(YAHOO_PROXY_URL);
+      proxyUrl.searchParams.set('url', request.url);
+      return globalThis.fetch(new Request(proxyUrl, request));
+    },
+  } : {}),
 });
 const app = express();
 const server = createServer(app);
