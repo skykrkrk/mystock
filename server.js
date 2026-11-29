@@ -182,7 +182,6 @@ let yahooSnapshotAt = 0;
 let yahooSnapshotPromise = null;
 let yahooSnapshotRetryAt = 0;
 let yahooRateLimitFailures = 0;
-let yahooQuoteCrumbBackoff = false;
 let yahooChartFallbackAt = 0;
 let yahooChartFallbackPromise = null;
 const YAHOO_CHART_FALLBACK_INTERVAL_MS = 30_000;
@@ -282,9 +281,10 @@ function refreshYahooSnapshotFromCharts() {
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, YAHOO_ITEMS.length) }, worker));
+    const finishedAt = Date.now();
+    yahooChartFallbackAt = finishedAt;
     if (updated > 0) {
-      yahooSnapshotAt = Date.now();
-      yahooChartFallbackAt = yahooSnapshotAt;
+      yahooSnapshotAt = finishedAt;
     }
   })().finally(() => { yahooChartFallbackPromise = null; });
   return yahooChartFallbackPromise;
@@ -302,7 +302,7 @@ function refreshYahooSnapshot() {
   if (yahooSnapshotPromise) return yahooSnapshotPromise;
   const now = Date.now();
   if (now < yahooSnapshotRetryAt) {
-    return yahooQuoteCrumbBackoff ? refreshYahooSnapshotFromCharts() : Promise.resolve();
+    return refreshYahooSnapshotFromCharts();
   }
   if (now - yahooSnapshotAt < YAHOO_SNAPSHOT_MIN_INTERVAL_MS) return Promise.resolve();
   yahooSnapshotPromise = yahooFinance.quote(YAHOO_SYMBOLS, { fields: YAHOO_QUOTE_FIELDS })
@@ -311,7 +311,6 @@ function refreshYahooSnapshot() {
       yahooSnapshotAt = Date.now();
       yahooRateLimitFailures = 0;
       yahooSnapshotRetryAt = 0;
-      yahooQuoteCrumbBackoff = false;
     })
     .catch((error) => {
       const rateLimit = isYahooRateLimitError(error);
@@ -323,20 +322,12 @@ function refreshYahooSnapshot() {
           YAHOO_RATE_LIMIT_MAX_BACKOFF_MS
         );
         yahooSnapshotRetryAt = Date.now() + backoffMs;
-        yahooQuoteCrumbBackoff = crumbError && !rateLimit;
-        if (rateLimit) {
-          logThrottled(
-            'yahoo-rate-limit',
-            '[Yahoo] quote rate limited; pausing retries for ' + Math.round(backoffMs / 1000) + 's'
-          );
-        } else {
-          logThrottled(
-            'yahoo-crumb',
-            '[Yahoo] quote cookie/crumb 실패; chart 메타데이터로 폴백 (' + Math.round(backoffMs / 1000) + 's 후 재시도):',
-            error?.message || error
-          );
-          return refreshYahooSnapshotFromCharts();
-        }
+        logThrottled(
+          rateLimit ? 'yahoo-rate-limit' : 'yahoo-crumb',
+          '[Yahoo] quote 실패; chart 메타데이터로 폴백 (' + Math.round(backoffMs / 1000) + 's 후 재시도):',
+          error?.message || error
+        );
+        return refreshYahooSnapshotFromCharts();
       }
       throw error;
     })
@@ -1305,7 +1296,9 @@ function startYahooQuotePoller(feed) {
         if (item.pfsymbol && !isOpen) continue;
         const snap = yahooSnapshot.get(item.symbol);
         if (!snap || !Number.isFinite(snap.price) || !Number.isFinite(snap.time)) {
-          logThrottled('yahoo-quote:' + item.id, '[Yahoo] ' + item.id + ' quote 값 없음');
+          if (yahooSnapshotAt > 0) {
+            logThrottled('yahoo-quote:' + item.id, '[Yahoo] ' + item.id + ' quote 값 없음');
+          }
           continue;
         }
         const sig = snap.price + '|' + snap.time + '|' + isOpen + '|' + snap.hasExt + '|' + snap.previousClose + '|' + snap.regularClose;
