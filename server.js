@@ -1318,7 +1318,7 @@ function startYahooQuotePoller(feed) {
         if (lastSent.get(item.id) === sig) continue;
         lastSent.set(item.id, sig);
         if (!feed.closed) {
-          broadcast(feed, {
+          const message = {
             id: item.id,
             // 장외가격이 있으면 헤더 가격으로 쓰고, base 는 클라이언트가 기준선/등락률 기준을 고를 때 쓴다.
             quote: { time: Math.floor(snap.time / 1000), value: snap.price },
@@ -1329,7 +1329,14 @@ function startYahooQuotePoller(feed) {
               ext: snap.hasExt,
               regular: isOpen,
             },
-          });
+          };
+          if (item.market === 'US' && !item.pfsymbol && !isOpen && !snap.hasExt) {
+            const time = getIntervalBucketTime(snap.time, feed.interval);
+            if (Number.isFinite(time) && Number.isFinite(snap.regularClose)) {
+              message.point = { time, value: snap.regularClose };
+            }
+          }
+          broadcast(feed, message);
         }
       }
     } catch (e) {
