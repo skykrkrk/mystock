@@ -703,7 +703,12 @@ app.get('/api/history', async (req, res) => {
     }
     const isOpen = isRegularMarketOpen(item);
     const usePfsymbol = Boolean(item.pfsymbol && !isOpen);
-    const cacheKey = id + '|' + days + '|' + (usePfsymbol ? 'hl' : 'regular');
+    const naverSession = item.source === 'naver'
+      ? '|' + getNaverDateRange().endDate + '|' + (isOpen
+        ? 'open'
+        : zonedParts(new Date(), 'Asia/Seoul').mins < 540 ? 'pre' : 'post')
+      : '';
+    const cacheKey = id + '|' + days + '|' + (usePfsymbol ? 'hl' : 'regular') + naverSession;
     const base = await cached(cacheKey, HISTORY_TTL_MS, () => loadBaseHistory(item, days, usePfsymbol));
     // 기준가 재료: 시작가(open) / Yahoo 정규장 가격(regularClose) / 장외가격 존재 여부(ext).
     let info = {
