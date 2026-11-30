@@ -464,6 +464,21 @@ function extractNaverLatestClose(rows, code) {
   return close;
 }
 
+async function fetchNaverRealtimeQuote(item) {
+  const json = await fetchNaverJson(NAVER_REALTIME_URL + encodeURIComponent(item.symbol));
+  if (json.resultCode !== 'success' || !Array.isArray(json.result?.areas)) {
+    throw new Error('Naver realtime unexpected response for ' + item.symbol);
+  }
+  const area = json.result.areas.find(a => a.name === 'SERVICE_INDEX');
+  const quote = area?.datas?.find(d => d.cd === item.symbol);
+  const value = Number(quote?.nv) / 100;
+  const timestamp = Number(json.result.time);
+  if (!quote || !Number.isFinite(value) || !Number.isFinite(timestamp)) {
+    throw new Error('Naver realtime missing quote for ' + item.symbol);
+  }
+  return { value, timestamp };
+}
+
 function getNaverSessionCloses(rows, today = getNaverDateRange().endDate) {
   const krOpen = isMarketOpenByClock('KR');
   const dates = new Set();
@@ -519,11 +534,16 @@ async function loadBaseHistory(item, days, usePfsymbol = false) {
           .then(getYahooSessionCloses)
         : Promise.resolve([]);
 
+    const regularClosePromise = usePfsymbol && item.source === 'naver'
+      ? fetchNaverRealtimeQuote(item).then(({ value }) => value).catch(e => {
+        logThrottled('naver-close:' + item.id, '[Naver] ' + item.id + ' 실시간 종가 조회 실패, 분봉 종가 사용:', e?.message || e);
+        return naverPromise.then(({ rows }) => extractNaverLatestClose(rows, item.symbol));
+      })
+      : Promise.resolve(0);
+
     const [arr, regularClose, sessionCloses] = await Promise.all([
       fetchHLCandles(coin, interval, nowMs - lookbackMs, nowMs),
-      usePfsymbol && naverPromise
-        ? naverPromise.then(({ rows }) => extractNaverLatestClose(rows, item.symbol))
-        : Promise.resolve(0),
+      regularClosePromise,
       sessionClosesPromise.catch(e => {
         logThrottled('session-close:' + item.id, '[session close] ' + item.id + ' 데이터 조회 실패:', e?.message || e);
         return [];
@@ -1357,17 +1377,7 @@ function startNaverPoller(feed) {
     try {
       // 종목별로 독립 처리: 하나가 실패해도 나머지 업데이트는 그대로 전송한다.
       const results = await Promise.allSettled(NAVER_ITEMS.map(async item => {
-        const json = await fetchNaverJson(NAVER_REALTIME_URL + encodeURIComponent(item.symbol));
-        if (json.resultCode !== 'success' || !Array.isArray(json.result?.areas)) {
-          throw new Error('Naver realtime unexpected response for ' + item.symbol);
-        }
-        const area = json.result.areas.find(a => a.name === 'SERVICE_INDEX');
-        const quote = area?.datas?.find(d => d.cd === item.symbol);
-        const value = Number(quote?.nv) / 100;
-        const timestamp = Number(json.result.time);
-        if (!quote || !Number.isFinite(value) || !Number.isFinite(timestamp)) {
-          throw new Error('Naver realtime missing quote for ' + item.symbol);
-        }
+        const { value, timestamp } = await fetchNaverRealtimeQuote(item);
         const msg = { id: item.id, quote: { time: Math.floor(timestamp / 1000), value } };
         // 차트 갱신용 point: 정규장 구간(09:00~15:30 KST)일 때만 추가 (히스토리와 같은 버킷 규칙)
         const mins = zonedParts(new Date(timestamp), 'Asia/Seoul').mins;
