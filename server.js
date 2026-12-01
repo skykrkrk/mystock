@@ -535,10 +535,7 @@ async function loadBaseHistory(item, days, usePfsymbol = false) {
         : Promise.resolve([]);
 
     const regularClosePromise = usePfsymbol && item.source === 'naver'
-      ? fetchNaverRealtimeQuote(item).then(({ value }) => value).catch(e => {
-        logThrottled('naver-close:' + item.id, '[Naver] ' + item.id + ' 실시간 종가 조회 실패, 분봉 종가 사용:', e?.message || e);
-        return naverPromise.then(({ rows }) => extractNaverLatestClose(rows, item.symbol));
-      })
+      ? naverPromise.then(({ rows }) => extractNaverLatestClose(rows, item.symbol))
       : Promise.resolve(0);
 
     const [arr, regularClose, sessionCloses] = await Promise.all([
@@ -633,11 +630,15 @@ async function loadBaseHistory(item, days, usePfsymbol = false) {
     }
     const targetDays = new Set(uniqueDays.slice(-days));
     const latestDisplayDay = uniqueDays[uniqueDays.length - 1];
+    const currentDay = formatIsoDate(new Date(), 'Asia/Seoul').replaceAll('-', '');
+    const previousCloseDay = latestDisplayDay === currentDay && uniqueDays.length >= 2
+      ? uniqueDays[uniqueDays.length - 2]
+      : latestDisplayDay;
 
     const displayPoints = [];
     let prevClose = NaN;
     for (const p of points) {
-      if (p.dayStr < latestDisplayDay) prevClose = p.value;
+      if (p.dayStr === previousCloseDay) prevClose = p.value;
       if (targetDays.has(p.dayStr)) displayPoints.push({ time: p.time, value: p.value });
     }
     if (!Number.isFinite(prevClose)) prevClose = displayPoints[0].value;
@@ -940,10 +941,6 @@ function getReferencePrice(ctx) {
     : ctx.previousClose;
   if (!isRegular && ctx.item.pfsymbol &&
       Number.isFinite(base?.regularClose) && base.regularClose > 0) {
-    return base.regularClose;
-  }
-  if (!isRegular && ctx.item.source === 'yahoo' && base?.ext &&
-      Number.isFinite(base.regularClose) && base.regularClose > 0) {
     return base.regularClose;
   }
   return previousClose;
