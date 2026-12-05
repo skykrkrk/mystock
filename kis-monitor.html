@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="theme-color" content="#131722" />
+<title>KIS 실시간 시장 모니터</title>
+<script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: #0b0e14; color: #d1d4dc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header {
+    position: sticky; top: 0; z-index: 100;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 10px 12px; background: #131722; border-bottom: 1px solid #222631;
+  }
+  .title-area { display: flex; align-items: center; gap: 8px; }
+  .ws-dot { width: 8px; height: 8px; border-radius: 50%; background: #ef5350; display: inline-block; }
+  .ws-dot.connected { background: #26a63a; box-shadow: 0 0 6px #26a63a; }
+  .controls { display: flex; gap: 8px; align-items: center; font-size: 12px; }
+  label { display: flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; }
+  select, button {
+    padding: 6px 10px; background: #1e222d; color: #f0f3fa;
+    border: 1px solid #323746; border-radius: 6px; font-size: 12px; cursor: pointer;
+  }
+  button.primary { background: #2962ff; border-color: #2962ff; font-weight: 600; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 8px; padding: 10px;
+  }
+  @media (min-width: 600px) {
+    .grid { grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); }
+  }
+  .card {
+    background: #131722; border: 1px solid #222631; border-radius: 8px;
+    padding: 8px 10px 6px; display: flex; flex-direction: column;
+  }
+  .card.closed { opacity: 0.72; }
+  body.hide-closed .card.closed { display: none; }
+  .top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 2px; gap: 4px; }
+  .name { font-size: 13px; font-weight: 600; color: #f0f3fa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ticker { font-size: 10px; color: #787b86; margin-left: 3px; }
+  .price-wrap { display: flex; align-items: baseline; gap: 4px; flex-shrink: 0; }
+  .last-time { font-size: 9px; color: #787b86; }
+  .price { font-size: 13px; font-weight: 700; }
+  .sub { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 11px; gap: 4px; }
+  .badge { font-size: 9px; padding: 1px 5px; border-radius: 3px; background: #1e222d; color: #848e9c; flex-shrink: 0; }
+  .badge.open { color: #26a63a; background: rgba(38,166,58,0.15); }
+  .sub-right { display: flex; align-items: center; gap: 5px; font-size: 11px; }
+  .prev-close { font-size: 10px; color: #787b86; }
+  .chart { position: relative; width: 100%; height: 110px; }
+  .err-msg { font-size: 10px; color: #ef5350; margin-top: 4px; word-break: keep-all; line-height: 1.3; }
+  .up { color: #26a63a; }
+  .down { color: #ef5350; }
+  .flat { color: #d1d4dc; }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 200;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.show { display: flex; }
+  .modal {
+    width: 100%; max-width: 420px; background: #131722; border: 1px solid #2a2e39;
+    border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal h3 { margin: 0; font-size: 15px; color: #fff; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+  .field input, .field select {
+    width: 100%; padding: 8px 10px; background: #0b0e14; color: #fff;
+    border: 1px solid #323746; border-radius: 6px; font-size: 13px;
+  }
+  .hint { font-size: 11px; color: #848e9c; line-height: 1.4; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  .status-bar { padding: 6px 12px; font-size: 11px; color: #848e9c; background: #0f131c; border-bottom: 1px solid #1c202b; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="title-area">
+    <span id="wsDot" class="ws-dot" title="웹소켓 상태"></span>
+    <strong id="headerTitle" style="font-size:14px;">KIS 모니터</strong>
+  </div>
+  <div class="controls">
+    <label><input type="checkbox" id="filterOpen" /> 개장만</label>
+    <select id="days">
+      <option value="1">1일</option>
+      <option value="2" selected>2일</option>
+    </select>
+    <button id="btnRefresh" title="새로고침">↻</button>
+    <button id="btnSettings">API 설정</button>
+  </div>
+</header>
+<div id="statusBar" class="status-bar">API 키를 설정하면 실시간 시세 및 15분봉 차트가 로드됩니다.</div>
+<div class="grid" id="grid"></div>
+
+<div id="settingsModal" class="modal-backdrop">
+  <div class="modal">
+    <h3>한국투자증권 Open API 설정</h3>
+    <div class="field">
+      <label>투자 구분</label>
+      <select id="cfgEnv">
+        <option value="real">실전투자 (openapi.koreainvestment.com)</option>
+        <option value="vps">모의투자 (openapivts.koreainvestment.com)</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>APP KEY</label>
+      <input type="text" id="cfgAppKey" placeholder="발급받은 App Key 입력" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label>APP SECRET</label>
+      <input type="password" id="cfgAppSecret" placeholder="발급받은 App Secret 입력" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label>CORS 프록시 URL (브라우저 직접 호출용)</label>
+      <input type="text" id="cfgProxy" placeholder="예: http://127.0.0.1:8787/?url=" />
+      <span class="hint">
+        로컬 테스트 시 <code>http://127.0.0.1:8787/?url=</code> 또는 Cloudflare Workers 주소 입력
+      </span>
+    </div>
+    <div class="modal-actions">
+      <button id="btnClearToken">토큰 초기화</button>
+      <button id="btnCloseModal">닫기</button>
+      <button id="btnSaveModal" class="primary">저장 및 시작</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const SYMBOLS = [
+  { id: 'KS11',  code: '0001',   name: '코스피',         market: 'KR',   type: 'KR_INDEX', wsTr: 'H0UPCNT0', wsKey: '0001' },
+  { id: 'KQ11',  code: '1001',   name: '코스닥',         market: 'KR',   type: 'KR_INDEX', wsTr: 'H0UPCNT0', wsKey: '1001' },
+  { id: 'KS200', code: '2001',   name: '코스피200',      market: 'KR',   type: 'KR_INDEX', wsTr: 'H0UPCNT0', wsKey: '2001' },
+  { id: 'KRW',   code: 'FX@KRW', name: '원달러환율',     market: 'FX24', type: 'OVERSEAS_INDEX', div: 'X' },
+  { id: 'DXY',   code: 'UUP',    name: '달러인덱스(UUP)', market: 'US',   type: 'US_STOCK', excd: 'AMS', altExcds: ['NYS', 'NAS'], wsTr: 'HDFSCNT0', wsKey: 'DAMSUUP' },
+  { id: 'BZF',   code: 'USO',    name: '원유(USO)',      market: 'US',   type: 'US_STOCK', excd: 'AMS', altExcds: ['NYS', 'NAS'], wsTr: 'HDFSCNT0', wsKey: 'DAMSUSO' },
+  { id: 'VIX',   code: 'VIX',    name: 'VIX',            market: 'US',   type: 'OVERSEAS_INDEX', div: 'N' },
+  { id: 'GSPC',  code: 'SPX',    name: 'S&P 500',        market: 'US',   type: 'OVERSEAS_INDEX', div: 'N' },
+  { id: 'NDX',   code: 'COMP',   name: 'Nasdaq 100',     market: 'US',   type: 'OVERSEAS_INDEX', div: 'N' },
+  { id: 'AAPL',  code: 'AAPL',   name: 'Apple',          market: 'US',   type: 'US_STOCK', excd: 'NAS', altExcds: ['NYS', 'AMS'], wsTr: 'HDFSCNT0', wsKey: 'DNASAAPL' },
+  { id: 'GOOGL', code: 'GOOGL',  name: 'Google',         market: 'US',   type: 'US_STOCK', excd: 'NAS', altExcds: ['NYS', 'AMS'], wsTr: 'HDFSCNT0', wsKey: 'DNASGOOGL' },
+  { id: 'NVDA',  code: 'NVDA',   name: 'NVIDIA',         market: 'US',   type: 'US_STOCK', excd: 'NAS', altExcds: ['NYS', 'AMS'], wsTr: 'HDFSCNT0', wsKey: 'DNASNVDA' },
+  { id: 'SCHD',  code: 'SCHD',   name: 'SCHD',           market: 'US',   type: 'US_STOCK', excd: 'AMS', altExcds: ['NYS', 'NAS'], wsTr: 'HDFSCNT0', wsKey: 'DAMSSCHD' },
+  { id: 'JEPI',  code: 'JEPI',   name: 'JEPI',           market: 'US',   type: 'US_STOCK', excd: 'NYS', altExcds: ['AMS', 'NAS'], wsTr: 'HDFSCNT0', wsKey: 'DNYSJEPI' },
+  { id: 'SPYM',  code: 'SPYM',   name: 'SPYM(SPLG)',     market: 'US',   type: 'US_STOCK', excd: 'AMS', altExcds: ['NYS', 'NAS'], altCodes: ['SPLG', 'SPY'], wsTr: 'HDFSCNT0', wsKey: 'DAMSSPYM' },
+  { id: 'QQQM',  code: 'QQQM',   name: 'QQQM',           market: 'US',   type: 'US_STOCK', excd: 'NAS', altExcds: ['NYS', 'AMS'], wsTr: 'HDFSCNT0', wsKey: 'DNASQQQM' },
+];
+
+const UP_COLOR = '#26a63a';
+const DOWN_COLOR = '#ef5350';
+const FLAT_COLOR = '#848e9c';
+const INTERVAL_SEC = 15 * 60;
+
+const cards = new Map();
+const wsSubMap = new Map();
+let kisWs = null;
+let pollTimer = null;
+
+function getConfig() {
+  return {
+    env: localStorage.getItem('kis_env') || 'real',
+    appKey: localStorage.getItem('kis_appkey') || '',
+    appSecret: localStorage.getItem('kis_appsecret') || '',
+    proxy: localStorage.getItem('kis_proxy') || '',
+  };
+}
+
+function getBaseUrls(env) {
+  return env === 'vps'
+    ? { rest: 'https://openapivts.koreainvestment.com:29443', ws: 'ws://ops.koreainvestment.com:31000' }
+    : { rest: 'https://openapi.koreainvestment.com:9443', ws: 'ws://ops.koreainvestment.com:21000' };
+}
+
+function setStatus(msg) {
+  document.getElementById('statusBar').textContent = msg;
+}
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+let apiQueue = Promise.resolve();
+let nextAllowedAt = 0;
+
+function enqueueKisRest(fn) {
+  const run = apiQueue.then(async () => {
+    const cfg = getConfig();
+    const gap = cfg.env === 'vps' ? 1200 : 1000;
+    const wait = nextAllowedAt - Date.now();
+    if (wait > 0) await sleep(wait);
+    nextAllowedAt = Date.now() + gap;
+    return fn();
+  });
+  apiQueue = run.catch(() => {});
+  return run;
+}
+
+async function kisFetch(path, options = {}) {
+  const cfg = getConfig();
+  const { rest } = getBaseUrls(cfg.env);
+  const targetUrl = rest + path;
+  const finalUrl = cfg.proxy ? cfg.proxy + encodeURIComponent(targetUrl) : targetUrl;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const res = await fetch(finalUrl, { ...options, signal: ctrl.signal });
+    const text = await res.text();
+    let json = {};
+    try { json = JSON.parse(text); } catch {}
+    if (!res.ok) {
+      const msg = json.msg1 || json.error_description || `HTTP ${res.status}`;
+      const err = new Error(msg);
+      err.msgCd = json.msg_cd || '';
+      throw err;
+    }
+    return json;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('요청 시간 초과 (프록시 응답 없음)');
+    if (e instanceof TypeError) {
+      throw new Error(cfg.proxy
+        ? '프록시 서버에 연결할 수 없습니다 (node local-proxy.mjs 확인)'
+        : 'CORS 차단됨: API 설정에서 프록시 URL을 입력하세요');
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getAccessToken() {
+  const cfg = getConfig();
+  if (!cfg.appKey || !cfg.appSecret) throw new Error('APP KEY / SECRET 미설정');
+
+  const cachedToken = localStorage.getItem('kis_token');
+  const cachedExp = Number(localStorage.getItem('kis_token_exp') || 0);
+  if (cachedToken && Date.now() < cachedExp - 60000) return cachedToken;
+
+  const data = await enqueueKisRest(() => kisFetch('/oauth2/tokenP', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      grant_type: 'client_credentials',
+      appkey: cfg.appKey,
+      appsecret: cfg.appSecret,
+    }),
+  }));
+
+  if (!data.access_token) throw new Error(data.msg1 || '토큰 발급 실패');
+  const expMs = Date.now() + (Number(data.expires_in) || 86400) * 1000;
+  localStorage.setItem('kis_token', data.access_token);
+  localStorage.setItem('kis_token_exp', String(expMs));
+  return data.access_token;
+}
+
+async function getApprovalKey() {
+  const cfg = getConfig();
+  const cachedKey = localStorage.getItem('kis_approval_key');
+  const cachedExp = Number(localStorage.getItem('kis_approval_exp') || 0);
+  if (cachedKey && Date.now() < cachedExp - 60000) return cachedKey;
+
+  const data = await enqueueKisRest(() => kisFetch('/oauth2/Approval', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify({
+      grant_type: 'client_credentials',
+      appkey: cfg.appKey,
+      secretkey: cfg.appSecret,
+    }),
+  }));
+
+  if (!data.approval_key) throw new Error(data.msg1 || '웹소켓 접속키 발급 실패');
+  localStorage.setItem('kis_approval_key', data.approval_key);
+  localStorage.setItem('kis_approval_exp', String(Date.now() + 23 * 3600 * 1000));
+  return data.approval_key;
+}
+
+async function kisGet(path, trId, params, retries = 3) {
+  const cfg = getConfig();
+  const token = await getAccessToken();
+  const qs = new URLSearchParams(params).toString();
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await enqueueKisRest(() => kisFetch(`${path}?${qs}`, {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          authorization: `Bearer ${token}`,
+          appkey: cfg.appKey,
+          appsecret: cfg.appSecret,
+          tr_id: trId,
+          custtype: 'P',
+        },
+      }));
+      if (res.rt_cd && res.rt_cd !== '0') {
+        const isRateLimit = res.msg_cd === 'EGW00201' || res.msg_cd === 'EGW00215' || (res.msg1 && res.msg1.includes('초과'));
+        if (isRateLimit && attempt < retries) {
+          await sleep(2500 * (attempt + 1));
+          continue;
+        }
+        throw new Error(res.msg1 || `API 오류 (${res.msg_cd})`);
+      }
+      return res;
+    } catch (e) {
+      const isRateLimit = e.msgCd === 'EGW00201' || e.msgCd === 'EGW00215' || (e.message && e.message.includes('초과'));
+      if (isRateLimit && attempt < retries) {
+        await sleep(2500 * (attempt + 1));
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+function isMarketOpen(market) {
+  const now = new Date();
+  if (market === 'KR') {
+    const kst = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Seoul' }));
+    const d = kst.getDay(), m = kst.getHours() * 60 + kst.getMinutes();
+    return d >= 1 && d <= 5 && m >= 540 && m < 930;
+  }
+  if (market === 'US') {
+    const ny = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
+    const d = ny.getDay(), m = ny.getHours() * 60 + ny.getMinutes();
+    return d >= 1 && d <= 5 && m >= 570 && m < 960;
+  }
+  if (market === 'FX24') {
+    const ny = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
+    const d = ny.getDay(), m = ny.getHours() * 60 + ny.getMinutes();
+    if (d === 6) return false;
+    if (d === 5 && m >= 1020) return false;
+    if (d === 0 && m < 1020) return false;
+    return true;
+  }
+  return true;
+}
+
+function bucket15m(unixSec) {
+  return Math.floor(unixSec / INTERVAL_SEC) * INTERVAL_SEC;
+}
+
+// 날짜(YYYY-MM-DD)별 마지막 종가 계산 → 직전 거래일 종가를 정확히 산출
+function calcPrevDayClose(points, tzOffsetHours, fallbackPrevClose) {
+  if (!points || points.length === 0) return fallbackPrevClose || 0;
+  const dayLast = new Map();
+  for (const p of points) {
+    const d = new Date((p.time + tzOffsetHours * 3600) * 1000);
+    const dayKey = d.toISOString().slice(0, 10);
+    dayLast.set(dayKey, p.value);
+  }
+  const days = Array.from(dayLast.keys()).sort();
+  if (days.length >= 2) {
+    return dayLast.get(days[days.length - 2]);
+  }
+  return fallbackPrevClose || 0;
+}
+
+async function fetchSymbolHistory(item, days) {
+  // 1. 국내 업종 지수 (15분봉 조회: FID_INPUT_HOUR_1 = '900')
+  if (item.type === 'KR_INDEX') {
+    const res = await kisGet('/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice', 'FHKUP03500200', {
+      FID_COND_MRKT_DIV_CODE: 'U',
+      FID_INPUT_ISCD: item.code,
+      FID_INPUT_HOUR_1: '900',
+      FID_PW_DATA_INCU_YN: 'Y',
+      FID_ETC_CLS_CODE: '0',
+    });
+    const out1 = res.output1 || {};
+    const apiPrev = Number(out1.bstp_nmix_prdy_clpr || out1.prdy_clpr || 0);
+    const apiDiff = Number(out1.bstp_nmix_prdy_vrss || out1.prdy_vrss || 0);
+    const apiRate = Number(out1.bstp_nmix_prdy_ctrt || out1.prdy_ctrt || 0);
+
+    const rows = Array.isArray(res.output2) ? res.output2 : [];
+    const map = new Map();
+    for (const r of rows) {
+      const dt = r.stck_bsop_date;
+      const tm = r.stck_cntg_hour;
+      const val = Number(r.bstp_nmix_prpr);
+      if (!dt || !tm || !Number.isFinite(val) || val <= 0) continue;
+      const hh = tm.padStart(6, '0');
+      const iso = `${dt.slice(0,4)}-${dt.slice(4,6)}-${dt.slice(6,8)}T${hh.slice(0,2)}:${hh.slice(2,4)}:00+09:00`;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) continue;
+      const t = bucket15m(Math.floor(ms / 1000));
+      map.set(t, val);
+    }
+    let points = Array.from(map.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+    if (days === 1 && points.length > 28) points = points.slice(-28);
+
+    const prevClose = apiPrev > 0 ? apiPrev : calcPrevDayClose(points, 9, 0);
+    return { points, prevClose, apiDiff, apiRate };
+  }
+
+  // 2. 미국 주식/ETF (15분봉 조회, 티커/거래소 자동 폴백)
+  if (item.type === 'US_STOCK') {
+    const codes = [item.code, ...(item.altCodes || [])];
+    const excds = [item.excd, ...(item.altExcds || [])];
+    let lastErr = null;
+
+    for (const sym of codes) {
+      for (const ex of excds) {
+        try {
+          const res = await kisGet('/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice', 'HHDFS76950200', {
+            AUTH: '',
+            EXCD: ex,
+            SYMB: sym,
+            NMIN: '15',
+            PINC: '1',
+            NEXT: '',
+            NREC: '120',
+            FILL: '',
+            KEYB: '',
+          });
+          const out1 = res.output1 || {};
+          const apiBase = Number(out1.base || out1.pcls || 0);
+          const rows = Array.isArray(res.output2) ? res.output2 : [];
+          const map = new Map();
+          for (const r of rows) {
+            const dt = r.kymd || r.xymd;
+            const tm = r.khms || r.xhms;
+            const val = Number(r.last);
+            if (!dt || !tm || !Number.isFinite(val) || val <= 0) continue;
+            const hh = tm.padStart(6, '0');
+            const tz = r.kymd ? '+09:00' : '-05:00';
+            const iso = `${dt.slice(0,4)}-${dt.slice(4,6)}-${dt.slice(6,8)}T${hh.slice(0,2)}:${hh.slice(2,4)}:00${tz}`;
+            const ms = Date.parse(iso);
+            if (!Number.isFinite(ms)) continue;
+            const t = bucket15m(Math.floor(ms / 1000));
+            map.set(t, val);
+          }
+          let points = Array.from(map.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+          if (points.length === 0) continue;
+
+          // 미국 정규장 기준(-5h) 전일 종가 산출: KIS 분봉 API의 output1.base가 0일 때 완벽 보완
+          const prevClose = apiBase > 0 ? apiBase : calcPrevDayClose(points, -5, 0);
+          if (days === 1 && points.length > 35) points = points.slice(-35);
+
+          item.resolvedCode = sym;
+          item.wsKey = 'D' + ex + sym;
+          wsSubMap.set(item.wsKey, item);
+          return { points, prevClose, apiDiff: 0, apiRate: 0 };
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+    }
+    if (lastErr) throw lastErr;
+    return { points: [], prevClose: 0, apiDiff: 0, apiRate: 0 };
+  }
+
+  // 3. 해외 지수 / 환율 (일봉 기반)
+  const today = new Date().toISOString().slice(0, 10).replaceAll('-', '');
+  const past = new Date(Date.now() - 25 * 86400 * 1000).toISOString().slice(0, 10).replaceAll('-', '');
+  const res = await kisGet('/uapi/overseas-price/v1/quotations/inquire-daily-chartprice', 'FHKST03030100', {
+    FID_COND_MRKT_DIV_CODE: item.div,
+    FID_INPUT_ISCD: item.code,
+    FID_INPUT_DATE_1: past,
+    FID_INPUT_DATE_2: today,
+    FID_PERIOD_DIV_CODE: 'D',
+  });
+  const out1 = res.output1 || {};
+  const apiPrev = Number(out1.ovrs_nmix_prdy_clpr || 0);
+  const apiDiff = Number(out1.ovrs_nmix_prdy_vrss || 0);
+  const apiRate = Number(out1.prdy_ctrt || out1.ovrs_nmix_prdy_ctrt || 0);
+
+  const rows = Array.isArray(res.output2) ? res.output2 : [];
+  const map = new Map();
+  for (const r of rows) {
+    const dt = r.stck_bsop_date;
+    const val = Number(r.ovrs_nmix_prpr);
+    if (!dt || !Number.isFinite(val) || val <= 0) continue;
+    const ms = Date.parse(`${dt.slice(0,4)}-${dt.slice(4,6)}-${dt.slice(6,8)}T00:00:00Z`);
+    if (!Number.isFinite(ms)) continue;
+    map.set(Math.floor(ms / 1000), val);
+  }
+  const points = Array.from(map.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+  const prevClose = apiPrev > 0 ? apiPrev : (points.length >= 2 ? points[points.length - 2].value : 0);
+  return { points, prevClose, apiDiff, apiRate };
+}
+
+// ───────────────────────── UI 렌더링 & 업데이트 ─────────────────────────
+const kstTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false });
+const kstDate = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric' });
+
+function fmtPrice(v) {
+  if (!v || !Number.isFinite(v)) return '-';
+  return v >= 1000
+    ? v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : v.toFixed(v < 10 ? 4 : 2);
+}
+
+function updateCardQuote(ctx, price, unixSec, explicitRate = null) {
+  ctx.currentPrice = price;
+  ctx.timeEl.textContent = unixSec ? kstTime.format(new Date(unixSec * 1000)) : '';
+  ctx.priceEl.textContent = fmtPrice(price);
+
+  if (ctx.prevClose > 0) {
+    ctx.prevEl.textContent = `종가 ${fmtPrice(ctx.prevClose)}`;
+  } else {
+    ctx.prevEl.textContent = '';
+  }
+
+  let pct = 0;
+  let diff = 0;
+  if (ctx.prevClose > 0 && price > 0) {
+    diff = price - ctx.prevClose;
+    pct = (diff / ctx.prevClose) * 100;
+  } else if (explicitRate !== null && Number.isFinite(explicitRate) && explicitRate !== 0) {
+    pct = explicitRate;
+    diff = explicitRate;
+  } else {
+    return;
+  }
+
+  const cls = diff > 0 ? 'up' : diff < 0 ? 'down' : 'flat';
+  const color = diff > 0 ? UP_COLOR : diff < 0 ? DOWN_COLOR : FLAT_COLOR;
+
+  ctx.priceEl.className = 'price ' + cls;
+  ctx.pctEl.className = 'pct ' + cls;
+  ctx.pctEl.textContent = `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`;
+
+  if (ctx.series && ctx.lastColor !== color) {
+    ctx.lastColor = color;
+    ctx.series.applyOptions({ lineColor: color, topColor: color + '33', bottomColor: color + '00' });
+  }
+}
+
+function setCardError(ctx, msg) {
+  ctx.errEl.textContent = msg || '';
+  ctx.errEl.style.display = msg ? 'block' : 'none';
+}
+
+function ensureChart(ctx) {
+  if (ctx.chart && ctx.series) return ctx.series;
+  if (typeof LightweightCharts === 'undefined') {
+    throw new Error('차트 라이브러리 로드 실패 (인터넷 연결 확인)');
+  }
+  const chart = LightweightCharts.createChart(ctx.chartEl, {
+    width: ctx.chartEl.clientWidth || 220,
+    height: 110,
+    layout: { background: { color: '#131722' }, textColor: '#6b7280', fontSize: 10 },
+    grid: { vertLines: { visible: false }, horzLines: { color: '#1b202c' } },
+    rightPriceScale: { visible: true, borderVisible: false, scaleMargins: { top: 0.12, bottom: 0.12 } },
+    timeScale: {
+      visible: true, timeVisible: true, borderColor: '#222631',
+      fixLeftEdge: true, fixRightEdge: true,
+      tickMarkFormatter: (t, type) => {
+        const d = new Date(Number(t) * 1000);
+        return type <= 2 ? kstDate.format(d) : kstTime.format(d);
+      }
+    },
+    crosshair: { mode: 0 },
+    handleScroll: false,
+    handleScale: false,
+    localization: { timeFormatter: ts => kstTime.format(new Date(ts * 1000)) },
+  });
+
+  const seriesOpts = { lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false };
+  const series = typeof chart.addAreaSeries === 'function'
+    ? chart.addAreaSeries(seriesOpts)
+    : chart.addSeries(LightweightCharts.AreaSeries, seriesOpts);
+
+  ctx.chart = chart;
+  ctx.series = series;
+  return series;
+}
+
+window.addEventListener('resize', () => {
+  for (const ctx of cards.values()) {
+    if (ctx.chart && ctx.chartEl.clientWidth > 0) {
+      ctx.chart.resize(ctx.chartEl.clientWidth, 110);
+    }
+  }
+});
+
+function initGrid() {
+  const grid = document.getElementById('grid');
+  grid.innerHTML = '';
+  cards.clear();
+  wsSubMap.clear();
+
+  for (const item of SYMBOLS) {
+    if (item.wsKey) wsSubMap.set(item.wsKey, item);
+    const open = isMarketOpen(item.market);
+    const card = document.createElement('div');
+    card.className = 'card' + (open ? '' : ' closed');
+    card.innerHTML = `
+      <div class="top">
+        <div><span class="name">${item.name}</span><span class="ticker">${item.code}</span></div>
+        <div class="price-wrap"><span class="last-time"></span><span class="price flat">-</span></div>
+      </div>
+      <div class="sub">
+        <span class="badge ${open ? 'open' : ''}">${open ? item.market : '마감'}</span>
+        <div class="sub-right">
+          <span class="prev-close"></span>
+          <span class="pct flat">0.00%</span>
+        </div>
+      </div>
+      <div class="chart"></div>
+      <div class="err-msg" style="display:none;"></div>
+    `;
+    grid.appendChild(card);
+
+    cards.set(item.id, {
+      item, card,
+      chart: null, series: null,
+      chartEl: card.querySelector('.chart'),
+      tickerEl: card.querySelector('.ticker'),
+      timeEl: card.querySelector('.last-time'),
+      priceEl: card.querySelector('.price'),
+      prevEl: card.querySelector('.prev-close'),
+      pctEl: card.querySelector('.pct'),
+      errEl: card.querySelector('.err-msg'),
+      prevClose: 0, prevLine: null, lastTime: 0, lastColor: '', currentPrice: 0,
+    });
+  }
+}
+
+async function connectKisWebSocket() {
+  if (kisWs) { try { kisWs.close(); } catch {} kisWs = null; }
+  const cfg = getConfig();
+  if (!cfg.appKey || !cfg.appSecret) return;
+
+  try {
+    const approvalKey = await getApprovalKey();
+    const { ws: wsUrl } = getBaseUrls(cfg.env);
+    const sock = new WebSocket(wsUrl);
+    kisWs = sock;
+
+    sock.onopen = async () => {
+      document.getElementById('wsDot').classList.add('connected');
+      for (const item of SYMBOLS) {
+        if (!item.wsTr || !item.wsKey) continue;
+        if (sock.readyState !== WebSocket.OPEN) break;
+        sock.send(JSON.stringify({
+          header: { approval_key: approvalKey, custtype: 'P', tr_type: '1', 'content-type': 'utf-8' },
+          body: { input: { tr_id: item.wsTr, tr_key: item.wsKey } },
+        }));
+        await sleep(250);
+      }
+    };
+
+    sock.onmessage = (ev) => {
+      const raw = ev.data;
+      if (typeof raw !== 'string') return;
+      if (raw.startsWith('{')) {
+        try {
+          const j = JSON.parse(raw);
+          if (j.header?.tr_id === 'PINGPONG') sock.send(raw);
+        } catch {}
+        return;
+      }
+      const parts = raw.split('|');
+      if (parts.length < 4) return;
+      const trId = parts[1];
+      const fields = parts[3].split('^');
+
+      let item = null;
+      let price = NaN;
+      if (trId === 'H0UPCNT0') {
+        item = wsSubMap.get(fields[0]);
+        price = Number(fields[2]);
+      } else if (trId === 'HDFSCNT0') {
+        item = wsSubMap.get(fields[0]);
+        price = Number(fields[11]);
+      }
+
+      if (!item || !Number.isFinite(price) || price <= 0) return;
+      const ctx = cards.get(item.id);
+      if (!ctx) return;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const bTime = bucket15m(nowSec);
+      updateCardQuote(ctx, price, nowSec);
+      if (ctx.series && bTime >= ctx.lastTime) {
+        ctx.series.update({ time: bTime, value: price });
+        ctx.lastTime = bTime;
+      }
+    };
+
+    sock.onclose = () => {
+      document.getElementById('wsDot').classList.remove('connected');
+    };
+  } catch (e) {
+    console.warn('WS 실패:', e);
+  }
+}
+
+async function loadAll() {
+  const cfg = getConfig();
+  if (!cfg.appKey || !cfg.appSecret) {
+    setStatus('우측 상단 [API 설정]에서 한국투자증권 APP KEY / SECRET을 입력하세요.');
+    return;
+  }
+
+  const days = Number(document.getElementById('days').value);
+  document.getElementById('headerTitle').textContent = `KIS 모니터 (${days}일)`;
+  setStatus('토큰 확인 중...');
+
+  try {
+    await getAccessToken();
+  } catch (e) {
+    setStatus('인증/프록시 오류: ' + e.message);
+    return;
+  }
+
+  let successCount = 0;
+  for (let i = 0; i < SYMBOLS.length; i++) {
+    const item = SYMBOLS[i];
+    const ctx = cards.get(item.id);
+    setStatus(`[${i + 1}/${SYMBOLS.length}] ${item.name} 조회 중...`);
+    setCardError(ctx, '');
+
+    try {
+      const { points, prevClose, apiRate } = await fetchSymbolHistory(item, days);
+      if (item.resolvedCode) ctx.tickerEl.textContent = item.resolvedCode;
+      if (points.length === 0) {
+        setCardError(ctx, '조회된 데이터 없음 (KIS 미제공 또는 휴장)');
+        continue;
+      }
+
+      const series = ensureChart(ctx);
+      ctx.prevClose = prevClose;
+
+      if (ctx.prevLine) {
+        try { series.removePriceLine(ctx.prevLine); } catch {}
+        ctx.prevLine = null;
+      }
+      if (prevClose > 0) {
+        ctx.prevLine = series.createPriceLine({
+          price: prevClose, color: '#6b7280', lineWidth: 1, lineStyle: 2, axisLabelVisible: true,
+        });
+      }
+
+      series.setData(points);
+      const last = points[points.length - 1];
+      ctx.lastTime = last.time;
+      updateCardQuote(ctx, last.value, last.time, apiRate);
+      ctx.chart.timeScale().fitContent();
+      successCount++;
+    } catch (e) {
+      setCardError(ctx, e.message || '조회 오류');
+    }
+  }
+
+  setStatus(`로드 완료 (${successCount}/${SYMBOLS.length}개 종목) · 마지막 갱신 ${kstTime.format(new Date())}`);
+  await connectKisWebSocket();
+
+  clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    for (const item of SYMBOLS.filter(s => s.type === 'OVERSEAS_INDEX' && isMarketOpen(s.market))) {
+      try {
+        const { points, prevClose, apiRate } = await fetchSymbolHistory(item, 1);
+        const ctx = cards.get(item.id);
+        if (points.length > 0 && ctx) {
+          if (prevClose > 0) ctx.prevClose = prevClose;
+          const last = points[points.length - 1];
+          updateCardQuote(ctx, last.value, last.time, apiRate);
+          if (ctx.series && last.time >= ctx.lastTime) {
+            ctx.series.update(last);
+            ctx.lastTime = last.time;
+          }
+        }
+      } catch {}
+    }
+  }, 45000);
+}
+
+const modal = document.getElementById('settingsModal');
+document.getElementById('btnSettings').onclick = () => {
+  const cfg = getConfig();
+  document.getElementById('cfgEnv').value = cfg.env;
+  document.getElementById('cfgAppKey').value = cfg.appKey;
+  document.getElementById('cfgAppSecret').value = cfg.appSecret;
+  document.getElementById('cfgProxy').value = cfg.proxy;
+  modal.classList.add('show');
+};
+document.getElementById('btnCloseModal').onclick = () => modal.classList.remove('show');
+document.getElementById('btnClearToken').onclick = () => {
+  localStorage.removeItem('kis_token');
+  localStorage.removeItem('kis_token_exp');
+  localStorage.removeItem('kis_approval_key');
+  localStorage.removeItem('kis_approval_exp');
+  alert('캐시된 토큰이 초기화되었습니다.');
+};
+document.getElementById('btnSaveModal').onclick = () => {
+  localStorage.setItem('kis_env', document.getElementById('cfgEnv').value);
+  localStorage.setItem('kis_appkey', document.getElementById('cfgAppKey').value.trim());
+  localStorage.setItem('kis_appsecret', document.getElementById('cfgAppSecret').value.trim());
+  localStorage.setItem('kis_proxy', document.getElementById('cfgProxy').value.trim());
+  modal.classList.remove('show');
+  loadAll();
+};
+document.getElementById('filterOpen').onchange = (e) => {
+  document.body.classList.toggle('hide-closed', e.target.checked);
+};
+document.getElementById('days').onchange = loadAll;
+document.getElementById('btnRefresh').onclick = loadAll;
+
+initGrid();
+loadAll();
+</script>
+</body>
+</html>
